@@ -1,0 +1,79 @@
+# Prerequisites
+*.d
+
+# Object files
+*.o
+*.ko
+*.obj
+*.elf
+
+# Linker output
+*.ilk
+*.map
+*.exp
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Libraries
+*.lib
+*.a
+*.la
+*.lo
+
+# Shared objects (inc. Windows DLLs)
+*.dll
+*.so
+*.so.*
+*.dylib
+
+# Executables
+*.exe
+*.out
+*.app
+*.i*86
+*.x86_64
+*.hex
+
+# Debug files
+*.dSYM/
+*.su
+*.idb
+*.pdb
+
+# Kernel Module Compile Results
+*.mod*
+*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+Mkfile.old
+dkms.conf
+/Debug/
+# ==================== car-ui 私有工程附加规则 ====================
+# 上游 lvgl 的演示/文档/脚本/测试目录体积 89MB，和本工程无关，不进仓库。
+# 但保留 lvgl/src（10MB）和顶层头文件，这样 clone 下来就能直接 make。
+/lvgl/demos/
+/lvgl/examples/
+/lvgl/docs/
+/lvgl/scripts/
+/lvgl/tests/
+/lvgl/env_support/
+/lvgl/.github/
+/lvgl/.gitmodules
+
+/lv_demos/
+/lv_examples/
+
+# 可执行文件（顶层 Makefile 的 BIN = demo）
+/demo
+
+# 编辑器与系统垃圾
+.vscode/
+desktop.ini
+Thumbs.db
+.DS_Store
+*.bak
+*.orig
+*.rej
