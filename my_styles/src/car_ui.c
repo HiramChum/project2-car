@@ -23,6 +23,7 @@
 #include "chat_page.h"
 #include "contacts_page.h"
 #include "game_page.h"
+#include "media_page.h"
 
 /* 中文字体（只有 14px 这一个） */
 LV_FONT_DECLARE(SourceHanSansCN_Light_14);
@@ -50,7 +51,7 @@ static lv_font_t s_font_cn;
 #define TAB_BAR_H   72
 
 /* ===== 全局对象 ===== */
-static lv_obj_t *g_page[CAR_PAGE_COUNT];      /* 每个页面对应的容器（主页/聊天/联系人/游戏/AI） */
+static lv_obj_t *g_page[CAR_PAGE_COUNT];      /* 每个页面对应的容器（主页/聊天/联系人/游戏/AI/影音） */
 static lv_obj_t *g_content;                   /* 承载所有页面的横向滚动容器 */
 static lv_obj_t *g_tab_label[CAR_PAGE_COUNT]; /* 底部标签文字 */
 static lv_obj_t *g_tab_high[CAR_PAGE_COUNT];  /* 底部选中高亮条 */
@@ -67,7 +68,7 @@ static lv_obj_t *g_notif_sys;      /* 面板里系统那一行 */
 
 static car_page_t g_cur_page = CAR_PAGE_HOME;
 
-static const char *g_tab_name[CAR_PAGE_COUNT] = {"主页", "聊天", "联系人", "游戏", "AI"};
+static const char *g_tab_name[CAR_PAGE_COUNT] = {"主页", "聊天", "联系人", "游戏", "AI", "影音"};
 
 static lv_style_t st_cn;    /* 中文 14px */
 static lv_style_t st_card;  /* 圆角卡片 */
@@ -3931,6 +3932,11 @@ car_page_t car_ui_current(void)
     return g_cur_page;
 }
 
+int car_ui_volume_get(void)
+{
+    return g_vol_pct;
+}
+
 void car_ui_init(void)
 {
     printf("[car_ui] init start\n");
@@ -3984,6 +3990,7 @@ void car_ui_init(void)
     contacts_page_build(g_page[CAR_PAGE_CONTACTS]);
     game_page_build(g_page[CAR_PAGE_GAME]);
     ai_page_build(g_page[CAR_PAGE_AI]);
+    media_page_build(g_page[CAR_PAGE_MEDIA]);
 
     top_bar_build(scr, scr_w);
     tab_bar_build(scr, scr_w, scr_h);

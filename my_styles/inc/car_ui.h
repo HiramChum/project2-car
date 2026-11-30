@@ -10,8 +10,8 @@ typedef enum
     CAR_PAGE_CHAT,          /* 聊天室   */
     CAR_PAGE_CONTACTS,      /* 联系人（我的资料 + 在线/好友名单） */
     CAR_PAGE_GAME,          /* 联网游戏（井字棋，TCP） */
-    CAR_PAGE_PINBALL,       /* 弹球（加速度计 + UDP） */
     CAR_PAGE_AI,            /* AI 聊天  */
+    CAR_PAGE_MEDIA,         /* 影音（mplayer 音视频 + 看图） */
     CAR_PAGE_COUNT
 } car_page_t;
 
@@ -26,6 +26,9 @@ lv_obj_t *car_ui_get_page(car_page_t page);
 
 /* 当前停在哪一页（页面横滑时由滚动回调更新） */
 car_page_t car_ui_current(void);
+
+/* 板载音量旋钮的当前百分比（0~100），影音页用它同步 mplayer 音量 */
+int car_ui_volume_get(void);
 
 /* 性能监视器（FPS/CPU + 内存 frag 面板）开关，默认开启，长按状态栏也可切换 */
 void car_ui_monitor_set(bool on);

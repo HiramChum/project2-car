@@ -574,7 +574,15 @@
 #if LV_USE_FS_STDIO
     #define LV_FS_STDIO_LETTER 'A'     /*Set an upper cased letter on which the drive will accessible (e.g. 'A')*/
     #define LV_FS_STDIO_PATH ""         /*Set the working directory. File/directory paths will be appended to it.*/
-    #define LV_FS_STDIO_CACHE_SIZE  8*1024*1024   /*>0 to cache this number of bytes in lv_fs_read()*/
+    /*
+     * 缓存必须设 0，不能给个非零值：
+     *   lv_fs_read_cached() 里 buffer_size 是 uint16_t，缓存大小一旦超过 65535 就被截断，
+     *   而且带缓存的那条路径在文件尾会把 br 强行改写成 btr，
+     *   内置解码器靠 "btr != br" 判断读失败，这样就被骗过去了，
+     *   bmp 底部几行会读到缓存里的旧数据 —— 看图页上就是画面下半截花掉。
+     *   关掉缓存走直读，br 才是真实的字节数。
+     */
+    #define LV_FS_STDIO_CACHE_SIZE  0
 #endif
 
 /*API for open, read, etc*/

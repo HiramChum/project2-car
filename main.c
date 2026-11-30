@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <signal.h>
 #include <time.h>
 #include <sys/time.h>
 #include "ui.h" 
@@ -28,6 +29,7 @@
 #include "my_styles/inc/chat_group_cache.h"
 #include "my_styles/inc/board_notify.h"
 #include "my_styles/inc/ai_chat.h"
+#include "my_styles/inc/media_page.h"
 
 /* 1024 * 600 像素，LV_COLOR_DEPTH 是 32 位 => 每像素 4 字节 => 约 2.4MB
  * 原来写 8 * 1024 * 1024 是"像素个数"，实际占 32MB BSS，白占 13 倍内存 */
@@ -35,6 +37,16 @@
 
 int main(int argc, char **argv)
 {
+    /*
+     * 忽略 SIGPIPE。
+     *
+     * 影音页往 mplayer 的 stdin 管道发 quit / volume 时，如果播放器刚好自己退了，
+     * 管道对端已关闭，write() 会触发 SIGPIPE，默认动作是直接结束整个进程 ——
+     * 表现就是"播放器退出那一刻整个车机界面黑屏消失"。
+     * 聊天、AI 那几个模块往已断开的 socket 写也一样会中招，统一在这里兜住。
+     */
+    signal(SIGPIPE, SIG_IGN);
+
     /*LittlevGL init*/
     lv_init();
 
@@ -184,7 +196,21 @@ int main(int argc, char **argv)
 
     /*Handle LitlevGL tasks (tickless mode)*/
     while(1) {
-        lv_timer_handler();
+        /*
+         * 影音页的收尾工作：回收 mplayer 子进程、视频期间监听点屏退出、
+         * 播完请求整屏重画。全部非阻塞，先跑它再进 LVGL。
+         */
+        media_pump();
+
+        /*
+         * 视频在放的时候，mplayer 的 fbdev2 输出和 LVGL 的 fbdev 驱动
+         * 写的是同一块 /dev/fb0，两边一起刷必然撕裂。
+         * 所以这段时间跳过 lv_timer_handler()，让 mplayer 独占屏幕，
+         * 播完（media_pump 里已经标脏整屏）再恢复。
+         */
+        if (!media_video_takeover())
+            lv_timer_handler();
+
         usleep(5000);
     }
 
