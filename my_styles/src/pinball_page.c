@@ -8,7 +8,6 @@
 #include "game_ui_common.h"
 #include "mpu6050.h"
 #include "pinball.h"
-#include "pinball_net.h"
 #include "pinball_page.h"
 
 /* ===== 布局：场地按 5:3 缩放，逻辑 1000x600 -> 像素 620x372 ===== */
@@ -56,22 +55,21 @@ static lv_obj_t *g_score;
 static lv_obj_t *g_meta;
 static lv_obj_t *g_mode_btn[2];
 static lv_obj_t *g_mode_lbl[2];
-static lv_obj_t *g_net_l[4];
 
 /* ===== 状态 ===== */
 static pb_state_t     g_state;
-static int            g_mode = MODE_SENSOR;
+static int            g_mode = MODE_TOUCH;
 static unsigned char  g_brick_shown[PB_ROWS][PB_COLS];
 static uint32_t       g_last_tick;
 
 /* 前向声明：构建函数里就要挂回调，回调又用到下面的静态函数 */
 static void mode_cb(lv_event_t *e);
 static void field_press_cb(lv_event_t *e);
+static void scroll_host_lock(bool lock);
 static void restart_cb(lv_event_t *e);
 static void status_refresh(void);
 static void labels_refresh(void);
 static void mode_refresh(void);
-static void net_refresh(void);
 static void field_draw(void);
 
 /* 逻辑坐标 -> 像素。用乘系数而不是除法，位置不会差一个像素来回抖 */
@@ -120,9 +118,13 @@ static void build_field(lv_obj_t *card)
     lv_obj_set_style_border_color(g_field, GAME_COLOR_LINE, 0);
     lv_obj_set_style_pad_all(g_field, 0, 0);
     lv_obj_clear_flag(g_field, LV_OBJ_FLAG_SCROLLABLE);
+    /* 场地上的一切手势都停在这里，不许冒泡给屏幕（否则拖球拍顺手一划就回主页了） */
+    lv_obj_clear_flag(g_field, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_flag(g_field, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(g_field, field_press_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(g_field, field_press_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_field, field_press_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(g_field, field_press_cb, LV_EVENT_PRESS_LOST, NULL);
 
     for (r = 0; r < PB_ROWS; r++)
     {
@@ -250,48 +252,31 @@ static void mode_refresh(void)
     }
 }
 
-static void net_refresh(void)
+static void hints_build(lv_obj_t *panel)
 {
-    pb_net_info_t n;
-    char buf[96];
+    static const char *lines[4] = {
+        "触摸：按住场地左右拖动",
+        "感应：倾斜板子控制球拍",
+        "清完砖块进入下一关",
+        "漏球扣命，命用完结束",
+    };
+    int i;
 
-    pb_net_info(&n);
-
-    if (!n.running)
+    for (i = 0; i < 4; i++)
     {
-        lv_label_set_text(g_net_l[0], "UDP 未启动 (端口被占用?)");
+        lv_obj_t *l = game_label(panel, lines[i], GAME_COLOR_TEXT_DIM);
+
+        lv_obj_set_pos(l, 0, i * 26);
+        lv_obj_set_width(l, INFO_INNER_W - 24);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
     }
-    else
-    {
-        snprintf(buf, sizeof(buf), "UDP %d  状态推送 20Hz", PB_NET_PORT);
-        lv_label_set_text(g_net_l[0], buf);
-    }
-
-    if (n.has_peer)
-        snprintf(buf, sizeof(buf), "已连 %s", n.peer);
-    else
-        snprintf(buf, sizeof(buf), "等待 PC 连接");
-
-    lv_label_set_text(g_net_l[1], buf);
-
-    snprintf(buf, sizeof(buf), "收 %d 包    发 %d 包", n.rx, n.tx);
-    lv_label_set_text(g_net_l[2], buf);
-
-    if (!n.has_peer)
-        lv_label_set_text(g_net_l[3], "遥控 未接入 (单机可玩)");
-    else if (n.remote_ctrl)
-        lv_label_set_text(g_net_l[3], "遥控 开启 - PC 在控制球拍");
-    else
-        lv_label_set_text(g_net_l[3], "遥控 已连接 - 等 PC 发 POS");
 }
 
 static void build_info(lv_obj_t *card)
 {
     lv_obj_t *title;
     lv_obj_t *panel;
-
     lv_obj_t *btn;
-    int i;
 
     title = game_label(card, "弹球 Pinball", GAME_COLOR_TEXT);
     lv_obj_set_pos(title, 0, 0);
@@ -319,13 +304,7 @@ static void build_info(lv_obj_t *card)
 
     panel = game_panel(card, 0, 202, INFO_INNER_W, 110);
 
-    for (i = 0; i < 4; i++)
-    {
-        g_net_l[i] = game_label(panel, "", GAME_COLOR_TEXT_DIM);
-        lv_obj_set_pos(g_net_l[i], 0, i * 26);
-        lv_obj_set_width(g_net_l[i], INFO_INNER_W - 24);
-        lv_label_set_long_mode(g_net_l[i], LV_LABEL_LONG_CLIP);
-    }
+    hints_build(panel);
 
     btn = game_button(card, 0, 322, INFO_INNER_W, 44, "重新开始", NULL);
     lv_obj_add_event_cb(btn, restart_cb, LV_EVENT_CLICKED, NULL);
@@ -337,17 +316,24 @@ static void mode_cb(lv_event_t *e)
 {
     int m = (int)(intptr_t)lv_event_get_user_data(e);
 
-    if (m == MODE_SENSOR && !mpu_accel_ok())
+    if (m == MODE_SENSOR)
     {
         /*
-         * 没有传感器就别让用户切过去卡在那儿。
-         * 板子上有 MPU6050，PC 上跑 SDL 模拟的时候必然没有，
-         * 自动留在触摸模式反而更好用。
+         * 传感器按需启动：默认走触摸，只有用户真去点"重力感应"才拉起采样线程。
+         * 这颗 MPU6050 走 sysfs，50Hz 每帧要开三个文件读，不用的时候纯浪费 CPU。
          */
-        g_mode = MODE_TOUCH;
-        mode_refresh();
-        lv_label_set_text(g_status, "没找到加速度计 - 已用触摸拖动");
-        return;
+        if (!mpu_accel_init())
+        {
+            g_mode = MODE_TOUCH;
+            mode_refresh();
+            lv_label_set_text(g_status, "没找到加速度计 - 已用触摸拖动");
+            return;
+        }
+    }
+    else
+    {
+        /* 切回触摸就把采样线程关掉，不留后台空转 */
+        mpu_accel_shutdown();
     }
 
     g_mode = m;
@@ -357,15 +343,29 @@ static void mode_cb(lv_event_t *e)
 
 static void field_press_cb(lv_event_t *e)
 {
+    lv_event_code_t code = lv_event_get_code(e);
     lv_indev_t *indev;
     lv_point_t p;
     lv_area_t a;
     double lx;
 
-    (void)e;
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
+    {
+        scroll_host_lock(false);
+        return;
+    }
 
     if (g_mode != MODE_TOUCH)
         return;
+
+    /*
+     * 手指按在场地上一拖，页面横向滚动容器会把这次拖动当成翻页手势，
+     * 结果球拍没怎么动，整个页面先滑走了。
+     * 所以在按下时把外层滚动临时关掉，松手再恢复 ——
+     * 只动 scroll_dir，不碰 SCROLLABLE，页面不会跳回第一页。
+     */
+    if (code == LV_EVENT_PRESSED)
+        scroll_host_lock(true);
 
     indev = lv_indev_get_act();
 
@@ -393,6 +393,35 @@ static void restart_cb(lv_event_t *e)
 }
 
 /* ==================== 每帧推进 ==================== */
+
+/*
+ * 找到承载所有页面的横向滚动容器：g_root(游戏页内层) -> 页面 -> 滚动容器。
+ * 拖动球拍时临时把它的 scroll_dir 关掉，松手再恢复横向。
+ */
+static lv_obj_t *scroll_host(void)
+{
+    lv_obj_t *page;
+
+    if (g_root == NULL)
+        return NULL;
+
+    page = lv_obj_get_parent(g_root);
+
+    if (page == NULL)
+        return NULL;
+
+    return lv_obj_get_parent(page);
+}
+
+static void scroll_host_lock(bool lock)
+{
+    lv_obj_t *c = scroll_host();
+
+    if (c == NULL)
+        return;
+
+    lv_obj_set_scroll_dir(c, lock ? LV_DIR_NONE : LV_DIR_HOR);
+}
 
 /*
  * 只在游戏页停在前台时推进物理。
@@ -439,7 +468,7 @@ static bool page_in_front(void)
  */
 static double paddle_from_tilt(double dt)
 {
-    double tilt = mpu_accel_tilt_x();
+    double tilt = mpu_accel_tilt_steer();
     double half = PB_PADDLE_W / 2.0;
     double span = PB_W / 2.0 - half;
     double t;
@@ -476,7 +505,6 @@ static void tick_cb(lv_timer_t *t)
     uint32_t now = lv_tick_get();
     double dt;
     double px;
-    double remote;
     int ev;
 
     (void)t;
@@ -487,18 +515,18 @@ static void tick_cb(lv_timer_t *t)
     if (!page_in_front())
         return;
 
+    /* 切到井字棋时弹球这一层被隐藏，物理和绘制都不用跑 */
+    if (g_root != NULL && lv_obj_has_flag(g_root, LV_OBJ_FLAG_HIDDEN))
+        return;
+
     if (dt <= 0.0)
         return;
 
     if (dt > 0.1)
         dt = 0.1;
 
-    /* ---- 控制源优先级：PC 遥控 > 传感器 > 触摸 ---- */
-    if (pb_net_remote_paddle(&remote))
-    {
-        pb_set_paddle(&g_state, remote);
-    }
-    else if (g_mode == MODE_SENSOR && mpu_accel_ok())
+    /* ---- 控制源：传感器（切到触摸模式时由触摸事件直接改 g_state.px） ---- */
+    if (g_mode == MODE_SENSOR && mpu_accel_ok())
     {
         px = paddle_from_tilt(dt);
         pb_set_paddle(&g_state, px);
@@ -513,17 +541,16 @@ static void tick_cb(lv_timer_t *t)
         labels_refresh();
         status_refresh();
     }
-
-    /* 把最新状态交给网络线程，它按 20Hz 推给 PC */
-    pb_net_push_state(&g_state);
 }
 
 static void info_timer_cb(lv_timer_t *t)
 {
     (void)t;
 
+    if (g_root != NULL && lv_obj_has_flag(g_root, LV_OBJ_FLAG_HIDDEN))
+        return;
+
     status_refresh();
-    net_refresh();
 }
 
 /* ==================== 入口 ==================== */
@@ -553,13 +580,7 @@ void pinball_page_build(lv_obj_t *parent)
     status_refresh();
     field_draw();
 
-    /* 传感器和网络都是"有就用，没有就降级"，不影响界面先出来 */
-    if (!mpu_accel_init())
-        g_mode = MODE_TOUCH;
-
-    if (!pb_net_start(PB_NET_PORT))
-        printf("[pinball] UDP 没起来，单机模式\n");
-
+    /* 默认触摸模式；重力感应按需启动（见 mode_cb），不默认占 CPU */
     g_last_tick = lv_tick_get();
 
     lv_timer_create(tick_cb, 20, NULL);

@@ -17,6 +17,8 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/time.h>
+#include <limits.h>
+#include <string.h>
 #include "ui.h" 
 
 //#include "test_bg_style_1.h"
@@ -35,8 +37,42 @@
  * 原来写 8 * 1024 * 1024 是"像素个数"，实际占 32MB BSS，白占 13 倍内存 */
 #define DISP_BUF_SIZE (1024 * 600)
 
+/*
+ * 把工作目录固定到 demo 自己所在的目录。
+ *
+ * chat_profile.txt / chat_friends.txt / chat_history.txt / chat_groups.txt
+ * 都是相对路径（见 chat_user.h 的说明），落点跟着"启动时的 cwd"走。
+ * 从 /mycode 启动和从 /root 启动，会读到两套完全不同的数据 ——
+ * 表现就是"换个目录跑，昵称变回驾驶员、好友和群全没了"。
+ *
+ * 这里用 /proc/self/exe 拿到可执行文件的绝对路径，取它的目录 chdir 过去，
+ * 之后不管用户从哪儿敲 ./demo，本地数据永远落在同一个地方。
+ * 注意：/proc/self/exe 是 Linux 专有的，本工程只编 Linux，够用。
+ */
+static void pin_cwd_to_exe_dir(void)
+{
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    char *slash;
+
+    if (n <= 0)
+        return;                 /* 拿不到就维持原样，退化成老行为 */
+
+    exe[n] = '\0';
+    slash = strrchr(exe, '/');
+
+    if (slash == NULL)
+        return;
+
+    *slash = '\0';
+
+    if (chdir(exe) != 0)
+        printf("[main] chdir(%s) 失败，本地数据可能读不到\n", exe);
+}
+
 int main(int argc, char **argv)
 {
+    pin_cwd_to_exe_dir();
     /*
      * 忽略 SIGPIPE。
      *

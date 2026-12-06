@@ -52,7 +52,7 @@ static lv_obj_t *g_ta;          /* 输入框 */
 static pinyin_ime_t *g_kb;      /* 拼音输入法面板（候选条 + 键盘） */
 static lv_obj_t *g_status;      /* 顶部状态文字 */
 static lv_obj_t *g_title;       /* 顶部标题，私聊时会变 */
-static lv_obj_t *g_exit_btn;    /* "回大厅"按钮，只在私聊/群里时出现 */
+static lv_obj_t *g_exit_btn;    /* "退出会话"按钮，只在私聊/群里时出现 */
 static lv_obj_t *g_leave_btn;   /* "退群"按钮，只在群聊时出现 */
 static lv_obj_t *g_room_btn;    /* "群组"按钮，打开群聊面板 */
 
@@ -62,7 +62,10 @@ static lv_obj_t *g_gp_list;     /* 可进入的群列表 */
 static lv_obj_t *g_gp_ta;       /* 新建群名输入框 */
 
 static char g_target[USER_NICK_LEN];   /* 私聊对象，空串 = 不在私聊 */
-static char g_room[CHAT_ROOM_NAME_LEN];/* 当前所在群，空串 = 大厅 */
+static char g_room[CHAT_ROOM_NAME_LEN];/* 当前所在群，空串 = 不在群里 */
+
+/* 空窗口时那句引导语的对象指针，一有消息进来就删掉 */
+static lv_obj_t *g_empty_hint;
 
 /*
  * 软键盘现在服务于谁：输入框 g_ta，还是群聊面板里的 g_gp_ta。
@@ -98,7 +101,11 @@ static void send_current_text(void)
         return;
 
     /*
-     * 三个发送去向，优先级：所在群 > 私聊对象 > 大厅。
+     * 只有两个发送去向，优先级：所在群 > 私聊对象。
+     *
+     * 公共大厅已经取消：一条消息必须有明确的接收者，否则"发给所有人"
+     * 只会变成刷屏。没选会话时直接提示去选，而不是偷偷发到一个大厅里。
+     *
      * 返回值必须检查：离线时消息根本发不出去，
      * 这里要给用户一句明确的"发送失败"，并且把文字留在输入框里，
      * 不然用户会以为发出去了，或者得重新打一遍。
@@ -107,8 +114,10 @@ static void send_current_text(void)
         ok = chat_client_group_send(g_room, txt);
     else if (g_target[0] != '\0')
         ok = chat_client_send_private(g_target, txt);
-    else
-        ok = chat_client_send(txt);
+    else {
+        chat_page_add_message("先选一个联系人或群，再发消息");
+        return;
+    }
 
     if (!ok) {
         chat_page_add_message("发送失败：未连接服务器");
@@ -236,14 +245,14 @@ static void exit_private_cb(lv_event_t *e)
 {
     (void)e;
 
-    /* "回大厅"要同时退出私聊和群聊，两个状态各清一个 */
+    /* 退出会话要同时退出私聊和群聊，两个状态各清一个 */
     chat_page_set_target(NULL);
     chat_page_set_room(NULL);
 }
 
 /*
- * 退群。和"回大厅"是两件事：
- *   回大厅只是把界面切回去，人还在群里；
+ * 退群。和"退出会话"是两件事：
+ *   退出会话只是把界面切回去，人还在群里；
  *   退群是真的离开这个群，服务器会把他从成员表里摘掉并落盘。
  *   所以这两个按钮必须分开，不能共用一个回调。
  */
@@ -296,18 +305,20 @@ static void gp_pick_cb(lv_event_t *e)
     lv_obj_t *btn = lv_event_get_target(e);
     const char *room = (const char *)lv_obj_get_user_data(btn);
 
-    if (room != NULL) {
-        /* 先让服务器把你加进群，再切过去；离线就别切，切了也发不出去 */
-        if (!chat_client_group_join(room)) {
-            chat_page_add_message("加入失败：未连接服务器");
-            return;
-        }
-        chat_page_set_room(room);
-        chat_page_add_message("已进入群聊");
-    } else {
-        chat_page_set_room(NULL);
+    /* 面板里只剩真实的群，没有群名的按钮不该存在 */
+    if (room == NULL) {
+        gp_close();
+        return;
     }
 
+    /* 先让服务器把你加进群，再切过去；离线就别切，切了也发不出去 */
+    if (!chat_client_group_join(room)) {
+        chat_page_add_message("加入失败：未连接服务器");
+        return;
+    }
+
+    chat_page_set_room(room);
+    chat_page_add_message("已进入群聊");
     gp_close();
 }
 
@@ -410,10 +421,9 @@ static void gp_add_room_btn(const char *name, int member_cnt, bool stale)
     lv_obj_center(lbl);
 }
 
-/* 重建"可进入的群"列表：大厅永远排第一，其余来自群缓存 */
+/* 重建"可进入的群"列表，数据来自群缓存（大厅已取消，不再有那一条） */
 static void gp_refresh(void)
 {
-    lv_obj_t *btn;
     lv_obj_t *lbl;
     int cnt;
     int i;
@@ -422,22 +432,6 @@ static void gp_refresh(void)
         return;
 
     lv_obj_clean(g_gp_list);
-
-    btn = lv_btn_create(g_gp_list);
-    lv_obj_set_size(btn, LV_PCT(100), 34);
-    lv_obj_set_style_bg_color(btn, COLOR_CARD, 0);
-    lv_obj_set_style_border_width(btn, 1, 0);
-    lv_obj_set_style_border_color(btn, COLOR_LINE, 0);
-    lv_obj_set_style_radius(btn, 10, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_user_data(btn, NULL);      /* user_data = NULL 代表大厅 */
-    lv_obj_add_event_cb(btn, gp_pick_cb, LV_EVENT_CLICKED, NULL);
-
-    lbl = lv_label_create(btn);
-    lv_obj_add_style(lbl, &st_cn, 0);
-    lv_obj_set_style_text_color(lbl, COLOR_TEXT, 0);
-    lv_label_set_text(lbl, "大厅（所有人）");
-    lv_obj_center(lbl);
 
     cnt = group_cache_count();
 
@@ -592,13 +586,31 @@ static void room_btn_cb(lv_event_t *e)
 
 /* ==================== 消息渲染 ==================== */
 
-/* 系统提示：居中灰字，不套气泡 */
-static void add_system_line(const char *text)
+/*
+ * 空窗口的引导语只该在"真的没内容"时出现。
+ * 一有消息进来就删掉它，否则它会一直挂在列表顶上，看着像一条假消息。
+ *
+ * 注意 g_empty_hint 可能已经被 lv_obj_clean 连带删掉了（换会话时清屏），
+ * 所以那边清完必须把它置 NULL，否则这里就是对已释放对象的二次删除。
+ */
+static void clear_empty_hint(void)
+{
+    if (g_empty_hint == NULL)
+        return;
+
+    lv_obj_del(g_empty_hint);
+    g_empty_hint = NULL;
+}
+
+/* 系统提示：居中灰字，不套气泡。返回控件指针，方便调用方记住它 */
+static lv_obj_t *add_system_line(const char *text)
 {
     lv_obj_t *lbl;
 
+    clear_empty_hint();
+
     if (g_list == NULL || text == NULL)
-        return;
+        return NULL;
 
     lbl = lv_label_create(g_list);
     lv_obj_add_style(lbl, &st_cn, 0);
@@ -607,6 +619,7 @@ static void add_system_line(const char *text)
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_WRAP);
     lv_label_set_text(lbl, text);
+    return lbl;
 }
 
 /*
@@ -630,6 +643,8 @@ static void add_chat_line(const char *from, const char *text, lv_color_t bg,
 
     /* 标点转换缓冲放 static，避开 -Wstack-usage=2048；只在主线程用 */
     static char s_conv[CHAT_MSG_LEN];
+
+    clear_empty_hint();
 
     if (g_list == NULL || text == NULL)
         return;
@@ -713,6 +728,69 @@ static void now_hm(char *out, int out_len)
     strftime(out, (size_t)out_len, "%H:%M", lt);
 }
 
+/*
+ * 这条消息属于当前正在看的会话吗？
+ *
+ * 三种会话各自独立成窗，靠的就是这个判断：不属于当前窗口的消息只入库、
+ * 不上屏。以前所有消息都往同一个列表里塞，群聊的话会跑到私聊窗口里，
+ * 用户以为发错人了。
+ */
+static bool in_current_view(chat_kind_t kind, const char *target)
+{
+    switch (kind) {
+    case CHAT_KIND_ROOM:
+        return (target != NULL && g_room[0] != '\0' &&
+                strcmp(g_room, target) == 0);
+
+    case CHAT_KIND_PRIVATE:
+        return (target != NULL && g_target[0] != '\0' &&
+                strcmp(g_target, target) == 0);
+
+    case CHAT_KIND_LOBBY:
+    default:
+        /*
+         * 公共大厅已取消：没有会话时窗口只显示"去选一个联系人"的引导，
+         * 不该把历史上那些没有接收者的公共消息翻出来。
+         */
+        return false;
+    }
+}
+
+/*
+ * 换会话后重建消息列表：清空控件，再把属于当前会话的历史画回来。
+ *
+ * 过滤规则交给 chat_history 那边实现（它手里有每条记录的 kind/target），
+ * 这里只负责"清屏 + 重放"。两边各写一份过滤判断，早晚会写岔。
+ */
+void chat_page_reload_view(void)
+{
+    bool has_session;
+
+    if (g_list == NULL)
+        return;
+
+    /*
+     * lv_obj_clean 会把列表里的子控件全删掉，包括那句引导语，
+     * 所以指针必须先置空，否则后面 clear_empty_hint 会二次释放。
+     */
+    lv_obj_clean(g_list);
+    g_empty_hint = NULL;
+
+    chat_history_replay();
+
+    /*
+     * 没有任何会话时列表是空的。空着一个大框会让人以为界面坏了，
+     * 所以补一句引导语，告诉用户去哪开始聊。
+     *
+     * 顺序很重要：先重放历史，再判断要不要提示 —— 反过来就成了
+     * "历史已经画出来了，下面还多贴一条引导"，看着像两条消息打架。
+     */
+    has_session = (g_room[0] != '\0' || g_target[0] != '\0');
+
+    if (!has_session)
+        g_empty_hint = add_system_line("从联系人页选一个好友或群，开始聊天");
+}
+
 void chat_page_add_message(const char *text)
 {
     char buf[300];
@@ -739,11 +817,15 @@ void chat_page_add_group_msg(const char *from, const char *text)
 
     mine = (strcmp(from, chat_client_my_nick()) == 0);
 
+    /* 先记账：不在当前会话里就不上屏，但历史一定要留下 */
+    chat_history_record(CHAT_KIND_LOBBY, NULL, from, text, mine);
+
+    if (!in_current_view(CHAT_KIND_LOBBY, NULL))
+        return;
+
     now_hm(tm, sizeof(tm));
     add_chat_line(mine ? "我" : from, text,
                   mine ? COLOR_BUBBLE_ME : COLOR_BUBBLE, mine, tm);
-
-    chat_history_record(CHAT_KIND_LOBBY, NULL, from, text, mine);
 }
 
 void chat_page_add_private_msg(const char *from, const char *to,
@@ -758,18 +840,20 @@ void chat_page_add_private_msg(const char *from, const char *to,
 
     now_hm(tm, sizeof(tm));
 
+    /* 私聊的"目标"统一记成对方昵称，不管是我发的还是收到的 */
+    peer = mine ? ((to != NULL) ? to : "?") : from;
+    chat_history_record(CHAT_KIND_PRIVATE, peer, from, text, mine);
+
+    if (!in_current_view(CHAT_KIND_PRIVATE, peer))
+        return;
+
     if (mine) {
-        snprintf(label, sizeof(label), "我 -> %s", (to != NULL) ? to : "?");
+        snprintf(label, sizeof(label), "我 -> %s", peer);
         add_chat_line(label, text, COLOR_BUBBLE_ME, true, tm);
-        peer = (to != NULL) ? to : "?";
     } else {
         snprintf(label, sizeof(label), "[私聊] %s", from);
         add_chat_line(label, text, COLOR_BUBBLE_PM, false, tm);
-        peer = from;
     }
-
-    /* 私聊的"目标"统一记成对方昵称，不管是我发的还是收到的 */
-    chat_history_record(CHAT_KIND_PRIVATE, peer, from, text, mine);
 }
 
 void chat_page_add_room_msg(const char *room, const char *from,
@@ -786,17 +870,21 @@ void chat_page_add_room_msg(const char *room, const char *from,
 
     mine = (strcmp(from, chat_client_my_nick()) == 0);
 
+    /* 先入库，再看要不要上屏：别的群的消息不该出现在当前群窗口里 */
+    chat_history_record(CHAT_KIND_ROOM, room, from, text, mine);
+
+    if (!in_current_view(CHAT_KIND_ROOM, room))
+        return;
+
     /*
-     * 群名一律写在气泡抬头里：
-     * 消息列表是"一条时间线"，大厅、私聊、各个群的消息混在一起，
-     * 不标来源的话根本分不清哪句是哪个群说的。
+     * 群名照样写在气泡抬头里：
+     * 万一同一个群名有重名、或者历史回放时来源被抹掉，
+     * 抬头里的群名就是最后一道可读性保障。
      */
     snprintf(label, sizeof(label), "[%s] %s", room, mine ? "我" : from);
 
     now_hm(tm, sizeof(tm));
     add_chat_line(label, text, mine ? COLOR_BUBBLE_ME : COLOR_BUBBLE, mine, tm);
-
-    chat_history_record(CHAT_KIND_ROOM, room, from, text, mine);
 }
 
 /*
@@ -833,8 +921,7 @@ void chat_page_add_replay_msg(chat_kind_t kind, const char *target,
 
     case CHAT_KIND_LOBBY:
     default:
-        add_chat_line(mine ? "我" : from, text,
-                      mine ? COLOR_BUBBLE_ME : COLOR_BUBBLE, mine, time);
+        /* 大厅已取消：这类消息没有接收者，也不该再有入口产生它 */
         break;
     }
 }
@@ -870,7 +957,7 @@ void chat_page_scroll_to_bottom(void)
 }
 
 /*
- * 标题和"回大厅"按钮的显示状态由 target / room 两个状态共同决定，
+ * 标题和"退出会话"按钮的显示状态由 target / room 两个状态共同决定，
  * 所以抽成一个函数，任何一处状态变化都只调它，避免两处各写一份
  * 判断逻辑、早晚写岔。
  */
@@ -899,7 +986,7 @@ static void update_title(void)
 
     /*
      * "退群"只在群里出现：私聊对象是个人，没有"退"这个概念，
-     * 大厅更是本来就不在群里，显示出来只会让人误点。
+     * 没进群的时候也没有"退"的对象，显示出来只会让人误点。
      */
     if (g_leave_btn != NULL) {
         if (g_room[0] != '\0')
@@ -911,12 +998,28 @@ static void update_title(void)
 
 void chat_page_set_target(const char *nick)
 {
-    if (nick == NULL || nick[0] == '\0')
+    if (nick == NULL || nick[0] == '\0') {
         g_target[0] = '\0';
-    else
+    } else {
         snprintf(g_target, sizeof(g_target), "%s", nick);
 
+        /*
+         * 切到私聊就等于离开群会话视图。
+         *
+         * 这和 set_room 里"进群清私聊"是同一件事的两面：发送时按
+         * "群 > 私聊"挑去向，两个变量同时有值就会出现
+         * "标题写着私聊、话却发进群里"。
+         *
+         * 只清视图，不调 chat_client_group_leave —— 人还在群里，
+         * 只是不在群里说话了。点个私聊就被退群是不能接受的语义。
+         */
+        g_room[0] = '\0';
+    }
+
     update_title();
+
+    /* 会话换了，列表也要换：别人的消息不能留在当前窗口里 */
+    chat_page_reload_view();
 }
 
 void chat_page_set_room(const char *name)
@@ -926,6 +1029,7 @@ void chat_page_set_room(const char *name)
     if (name == NULL || name[0] == '\0') {
         g_room[0] = '\0';
         update_title();
+        chat_page_reload_view();
         return;
     }
 
@@ -937,6 +1041,8 @@ void chat_page_set_room(const char *name)
     /* 进群就意味着不再是私聊状态，否则发送优先级会打架 */
     g_target[0] = '\0';
     update_title();
+
+    chat_page_reload_view();
 
     snprintf(buf, sizeof(buf), "已进入群聊 %s", g_room);
     chat_page_add_message(buf);
@@ -1023,9 +1129,9 @@ void chat_page_build(lv_obj_t *parent)
     lv_obj_set_style_text_color(g_title, COLOR_TEXT, 0);
     lv_label_set_text(g_title, "聊天室");
 
-    /* "回大厅"按钮：私聊或群聊状态下出现，点一下两个状态一起退出 */
+    /* "退出会话"按钮：私聊或群聊状态下出现，点一下两个状态一起退出 */
     g_exit_btn = lv_btn_create(top);
-    lv_obj_set_size(g_exit_btn, 70, 26);
+    lv_obj_set_size(g_exit_btn, 56, 26);
     lv_obj_set_style_bg_color(g_exit_btn, COLOR_CARD, 0);
     lv_obj_set_style_bg_opa(g_exit_btn, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(g_exit_btn, 10, 0);
@@ -1038,7 +1144,7 @@ void chat_page_build(lv_obj_t *parent)
     btn_lbl = lv_label_create(g_exit_btn);
     lv_obj_add_style(btn_lbl, &st_cn, 0);
     lv_obj_set_style_text_color(btn_lbl, COLOR_ACCENT, 0);
-    lv_label_set_text(btn_lbl, "回大厅");
+    lv_label_set_text(btn_lbl, "退出");
     lv_obj_center(btn_lbl);
 
     /* "退群"按钮：只在群聊时出现，点一下真的离开这个群 */

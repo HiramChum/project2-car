@@ -17,7 +17,10 @@
 
 /*
  * 消息属于哪个会话。聊天记录落盘和回放都要靠它区分：
- * 大厅没有目标，群聊的目标是群名，私聊的目标是对方昵称。
+ * 群聊的目标是群名，私聊的目标是对方昵称。
+ *
+ * CHAT_KIND_LOBBY 只为兼容旧的历史记录文件而保留：
+ * 公共大厅已取消，这类记录不再显示（详见 chat_history.c 的 replay_match）。
  */
 typedef enum {
     CHAT_KIND_LOBBY   = 0,
@@ -67,6 +70,14 @@ void chat_page_set_target(const char *nick);
 const char *chat_page_get_target(void);
 
 /*
+ * 按当前会话（某群 / 某私聊对象）重建消息列表：
+ * 清空控件，再让 chat_history 把属于这个会话的记录画回来。
+ *
+ * 切换会话时必须调用，否则上一个会话的消息会留在屏幕上。
+ */
+void chat_page_reload_view(void);
+
+/*
  * 群列表变了，重画"群组"面板。
  *
  * 数据源是 chat_group_cache，这里只负责画。
@@ -77,12 +88,12 @@ const char *chat_page_get_target(void);
 void chat_page_refresh_groups(void);
 
 /*
- * 切换当前所在群聊。传 NULL/空串 = 回大厅（就是原来的公共聊天室）。
+ * 切换当前所在群聊。传 NULL/空串 = 退出当前群会话，界面回到空状态。
  * 进入群聊后标题变成"群：xxx"，发送按钮改发到该群。
  */
 void chat_page_set_room(const char *name);
 
-/* 当前所在群名，在大厅时返回 NULL */
+/* 当前所在群名，不在群里时返回 NULL */
 const char *chat_page_get_room(void);
 
 /*

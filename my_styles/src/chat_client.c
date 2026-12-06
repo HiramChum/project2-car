@@ -56,6 +56,17 @@ static lv_timer_t  *s_timer = NULL;
 static char s_my_nick[USER_NICK_LEN];
 
 /*
+ * 待我处理的好友请求（别人请求加我）。
+ *
+ * 服务器一上线就整份推（freqs），之后每来一条新的推一条（freq）。
+ * 两份报文都只是"把这份队列刷新一下"，联系人页照着队列画，
+ * 不在本地另存一份 —— 两个地方各存一份必然对不上。
+ */
+#define REQ_MAX 16
+static char s_reqs[REQ_MAX][USER_NICK_LEN];
+static int  s_req_cnt;
+
+/*
  * 断线重连用的状态。
  *
  * 服务器跑在 PC 上，随手重启一下、网线松一下 socket 就断了。
@@ -530,16 +541,13 @@ static void dispatch(const char *line)
     if (t == NULL) {
         /* 没有类型字段，忽略 */
     } else if (strcmp(t, "msg") == 0) {
-        const char *from = json_str(root, "from");
-
-        chat_page_add_group_msg(from, json_str(root, "text"));
-
         /*
-         * 只提示"别人的消息"。大厅是广播的，自己发的那条也会绕回来，
-         * 不判断的话每发一句自己的灯就闪一轮，很傻。
+         * 公共大厅已取消：客户端不再发这类报文，收到也不再显示。
+         *
+         * 服务端那套广播逻辑还留着（老客户端可能仍在用），
+         * 但我们这边直接丢掉 —— 显示出来等于把"没有接收者的聊天"
+         * 又塞回界面，等于白改。
          */
-        if (from != NULL && strcmp(from, s_my_nick) != 0)
-            board_notify_message();
     } else if (strcmp(t, "pm") == 0) {
         cJSON *self = cJSON_GetObjectItem(root, "self");
         bool mine = (self != NULL && self->type == cJSON_True);
@@ -613,6 +621,72 @@ static void dispatch(const char *line)
             contacts_page_refresh();
         } else if (n != NULL) {
             snprintf(s_my_nick, sizeof(s_my_nick), "%s", n);
+        }
+    } else if (strcmp(t, "freqs") == 0 || strcmp(t, "freq") == 0) {
+        /*
+         * 好友请求队列。
+         *
+         *   freqs —— 整份列表（刚上线时服务器补推的）
+         *   freq  —— 实时来的单条（"某某请求加你为好友"）
+         *
+         * 两种都只做一件事：把 s_reqs 更新成服务器现在的样子，
+         * 再让联系人页重画。页面不自己维护这份数据。
+         */
+        cJSON *arr = cJSON_GetObjectItem(root, "list");
+
+        if (arr != NULL && arr->type == cJSON_Array) {
+            int cnt = cJSON_GetArraySize(arr);
+
+            s_req_cnt = 0;
+            for (int i = 0; i < cnt && s_req_cnt < REQ_MAX; i++) {
+                cJSON *it = cJSON_GetArrayItem(arr, i);
+
+                if (it != NULL && it->type == cJSON_String &&
+                    it->valuestring != NULL && it->valuestring[0] != '\0') {
+                    snprintf(s_reqs[s_req_cnt], USER_NICK_LEN, "%s",
+                             it->valuestring);
+                    s_req_cnt++;
+                }
+            }
+        } else {
+            const char *who = json_str(root, "who");
+
+            if (who != NULL && who[0] != '\0') {
+                int dup = 0;
+                char tip[96];
+
+                for (int i = 0; i < s_req_cnt; i++) {
+                    if (strcmp(s_reqs[i], who) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+
+                if (!dup && s_req_cnt < REQ_MAX) {
+                    snprintf(s_reqs[s_req_cnt], USER_NICK_LEN, "%s", who);
+                    s_req_cnt++;
+                }
+
+                /*
+                 * 用户此刻多半不在联系人页，光刷新列表他看不见，
+                 * 所以再往聊天页丢一条系统提示，保证有"物理提示"。
+                 */
+                snprintf(tip, sizeof(tip), "%s 请求加你为好友，去联系人页处理",
+                         who);
+                chat_page_add_message(tip);
+            }
+        }
+
+        contacts_page_refresh();
+    } else if (strcmp(t, "frej") == 0) {
+        /* 对方拒绝了你的请求：给个提示，别让人一直等 */
+        const char *who = json_str(root, "who");
+        char tip[96];
+
+        if (who != NULL && who[0] != '\0') {
+            snprintf(tip, sizeof(tip), "%s 拒绝了你的好友请求", who);
+            chat_page_add_message(tip);
+            contacts_page_set_hint("对方拒绝了好友请求");
         }
     } else if (strcmp(t, "friend") == 0 || strcmp(t, "unfriend") == 0) {
         /*
@@ -737,6 +811,12 @@ static void dispatch(const char *line)
         group_cache_purge_unconfirmed();
 
         chat_page_refresh_groups();
+
+        /*
+         * 联系人页也有"群聊"分组，群表一变（建群/进群/退群）它也得重画，
+         * 否则用户退完群回到联系人页，按钮还写着"进群"。
+         */
+        contacts_page_refresh();
     } else if (strcmp(t, "gmsg") == 0) {
         const char *from = json_str(root, "from");
 
@@ -870,6 +950,83 @@ bool chat_client_friend_add(const char *nick)
     cJSON_AddStringToObject(o, "t", "friend");
     cJSON_AddStringToObject(o, "to", nick);
     return send_obj(o);
+}
+
+/*
+ * 同意 / 拒绝别人的好友请求。
+ *
+ * 同意之后服务器会给双方各推一条 friend 报文，本地好友名单在那一刻才更新；
+ * 这里只负责把"我点了同意"发出去。
+ */
+bool chat_client_friend_accept(const char *nick)
+{
+    cJSON *o;
+
+    if (nick == NULL || nick[0] == '\0')
+        return false;
+
+    o = cJSON_CreateObject();
+    if (o == NULL)
+        return false;
+
+    cJSON_AddStringToObject(o, "t", "faccept");
+    cJSON_AddStringToObject(o, "who", nick);
+    return send_obj(o);
+}
+
+bool chat_client_friend_reject(const char *nick)
+{
+    cJSON *o;
+
+    if (nick == NULL || nick[0] == '\0')
+        return false;
+
+    o = cJSON_CreateObject();
+    if (o == NULL)
+        return false;
+
+    cJSON_AddStringToObject(o, "t", "freject");
+    cJSON_AddStringToObject(o, "who", nick);
+    return send_obj(o);
+}
+
+/* 待处理请求条数 / 第 idx 条的请求人昵称（联系人页据此画"同意/拒绝"） */
+int chat_client_req_count(void)
+{
+    return s_req_cnt;
+}
+
+const char *chat_client_req_at(int idx)
+{
+    if (idx < 0 || idx >= s_req_cnt)
+        return NULL;
+
+    return s_reqs[idx];
+}
+
+/*
+ * 本地把一条请求从队列里删掉。
+ *
+ * 点完"同意/拒绝"立刻删，界面马上有反应；
+ * 服务器随后推来的 freqs 会再校正一遍，两边最终一致。
+ */
+void chat_client_req_drop(const char *nick)
+{
+    int i;
+
+    if (nick == NULL || nick[0] == '\0')
+        return;
+
+    for (i = 0; i < s_req_cnt; i++) {
+        if (strcmp(s_reqs[i], nick) != 0)
+            continue;
+
+        for (int k = i; k + 1 < s_req_cnt; k++)
+            snprintf(s_reqs[k], USER_NICK_LEN, "%s", s_reqs[k + 1]);
+
+        s_req_cnt--;
+        return;
+    }
 }
 
 bool chat_client_friend_remove(const char *nick)

@@ -20,18 +20,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <linux/input.h>
+#include <linux/fb.h>
 
 #include "media_page.h"
 #include "car_ui.h"
@@ -61,6 +65,38 @@ LV_FONT_DECLARE(SourceHanSansCN_Light_14);
 #define MEDIA_SCAN_DEPTH  3       /* 从根目录往下最多挖 3 层 */
 #define MEDIA_TICK_MS     200     /* UI 轮询节奏 */
 #define MEDIA_MAX_DYING   4       /* 已经喊过 quit、还没咽气的子进程 */
+
+/* ===== 进度条 ===== */
+#define VBAR_PAD_X        48      /* 视频进度条左右留白 */
+#define VBAR_BAND_H       48      /* 视频进度条底带高度 */
+#define VBAR_TRACK_H      6       /* 轨道粗细 */
+#define VBAR_IDLE_MS      3000    /* 多久没人碰就自动收起来 */
+#define VBAR_LINGER_MS    600     /* 拖完手抬起后，进度条再停这么久，让人看清拖到哪儿 */
+#define VBAR_REDRAW_MS    50      /* 暂停状态下隔多久补画一次（seek 后 mplayer 会重绘整帧） */
+#define VBAR_SETTLE_MS    180     /* 刚发完 pause 等这么久再画，等 mplayer 把手里那几帧吐完 */
+#define VBAR_CLOSE_W      64      /* 底带右侧退出键的宽度 */
+
+/* 音乐进度条（LVGL 控件，摆在播放器卡片里） */
+#define BAR_TRACK_Y       258     /* 轨道纵向位置 */
+#define BAR_TRACK_H       6       /* 轨道粗细 */
+#define BAR_KNOB_D        14      /* 圆点直径 */
+#define BAR_KNOB_Y        254     /* 圆点纵向位置：轨道居中 */
+#define BAR_HIT_Y         244     /* 透明热区上沿 */
+#define BAR_HIT_H         32      /* 透明热区高度，手指好按 */
+
+/* ===== 固定媒体目录 ===== */
+/*
+ * 播放器只认这一个目录，音视频丢进去就完事，不用管 U 盘挂在哪。
+ * 想换地方就 export CAR_MEDIA_DIR=/xxx。
+ * 目录不存在会自动建；文件系统只读建不了，就退回 /tmp/media。
+ *
+ * 写死 /media 的根：板上音视频都直接放这儿，扫一层就够，
+ * 不再往下钻 —— 否则会钻进 /media/sdcard0、/media/udisk0 这些挂载点，
+ * 把卡里的东西混进列表。
+ */
+#define MEDIA_FIXED_DIR   "/media"
+#define MEDIA_FIXED_DEPTH 1
+#define MEDIA_FIXED_BAK   "/tmp/media"
 
 /* ===== 数据结构 ===== */
 
@@ -104,13 +140,90 @@ static bool            s_video_live;      /* 视频正占着 /dev/fb0 */
 static bool            s_repaint;         /* 视频结束后请求整屏重画 */
 static bool            s_stop_req;        /* 已经喊过 quit，别再重复喊 */
 static int             s_playing = -1;    /* 正在播的文件下标 */
-static time_t          s_started;
 static media_child_t   s_dying[MEDIA_MAX_DYING];
 static int             s_dying_n;
 static int             s_touch_fd = -1;   /* 视频期间监听"点屏退出" */
 static int             s_vol_sent = -1;   /* 上次发给 mplayer 的音量，避免每 200ms 重复发 */
 static bool            s_exec_fail;
 static char            s_hint[96] = "";   /* 临时提示，比如 mplayer 起不来 */
+
+/*
+ * ===== 视频全屏进度条 =====
+ *
+ * 全屏播放期间 LVGL 整个停摆（主循环跳过 lv_timer_handler），lv_obj 画不上去，
+ * 只能自己 mmap /dev/fb0 直接写像素。写进去的东西 mplayer 下一帧会整片刷掉，
+ * 所以主循环每轮都要补画一次。
+ */
+static int             s_fbv_fd = -1;
+static uint8_t        *s_fbv_mem;         /* mmap 到的显存首地址 */
+static size_t          s_fbv_size;        /* mmap 长度，munmap 要用 */
+static int             s_fbv_w;
+static int             s_fbv_h;
+static int             s_fbv_bpp;         /* 16 / 24 / 32 */
+static size_t          s_fbv_line;        /* 一行多少字节 */
+static bool            s_vbar_on;         /* 进度条此刻是否在屏幕上 */
+static uint32_t        s_vbar_hide_at;    /* 到这个时刻就自动收起来 */
+static bool            s_vbar_drag;       /* 手指正压在进度条上拖 */
+static double          s_vbar_drag_ratio; /* 拖动中的位置比例 0~1 */
+static bool            s_vbar_exit;       /* 用户点了底带右侧 ✕，请求退出视频 */
+static uint32_t        s_vbar_next_draw;  /* 下一次补画的时刻 */
+static uint32_t        s_vbar_ready_at;   /* 到这个时刻才允许落笔（等 mplayer 停干净） */
+static bool            s_vbar_paused;     /* 这次是进度条把视频按停的，收起来要恢复 */
+static bool            s_vbar_seeked;     /* 进度条期间跳转过，底带备份已经对不上了 */
+static bool            s_vbar_hold;       /* 手已经抬了，进度条先停在目标位置，退场时才真跳 */
+static double          s_vbar_pend_ratio; /* 攒着的那一跳，退场时执行 */
+static uint8_t        *s_vbar_bak;        /* 底带像素备份，收起来时还原 */
+static bool            s_vbar_saved;      /* 备份是否有效 */
+
+/* 这几个实现放在文件靠后，先声明一下，免得播放链路里提前调用时没有原型 */
+static bool fbv_open(void);
+static void fbv_close(void);
+static void vbar_show(void);
+static void vbar_hide(void);
+static void vbar_draw(void);
+static bool player_seek_ratio(double ratio);
+
+/* ===== 视频期间的触摸 ===== */
+static int             s_touch_x = -1;    /* 最近一次触摸坐标，已换算成屏幕像素 */
+static int             s_touch_y = -1;
+static bool            s_touch_down;
+static bool            s_touch_pending;   /* 按下了但坐标还没到，等报上来再判定 */
+static int             s_abs_x_min;       /* 触摸屏原始量程，用来做换算 */
+static int             s_abs_x_max;
+static int             s_abs_y_min;
+static int             s_abs_y_max;
+
+/*
+ * ===== mplayer 的 stdout =====
+ *
+ * slave 模式下 mplayer 会把 ANS_ 开头的应答打到 stdout，
+ * 其中 ANS_TIME_POSITION=12.34 就是当前播放位置（秒）。
+ * 歌词要对上时间，只能靠它，所以 stdout 单独接一根管道，专线程读。
+ */
+static int              s_out_fd = -1;
+static pthread_t        s_out_tid;
+static volatile bool    s_out_run;      /* 读线程还活着 */
+static volatile bool    s_out_thread;   /* 线程是否在跑（停的时候等它收尾） */
+static pthread_mutex_t  s_pos_mtx = PTHREAD_MUTEX_INITIALIZER;
+static double           s_pos_sec;      /* 当前播放位置，秒 */
+static bool             s_pos_ok;       /* 至少收到过一次应答 */
+static double           s_clk_sec;      /* 秒表兜底：mplayer 不应答时靠它走歌词 */
+static double           s_dur_sec;      /* 总时长，秒；0 = 还不知道 */
+static bool             s_dur_ok;       /* 总时长是否已经拿到 */
+static bool             s_probe_busy;   /* 时长兜底探测线程是否在跑 */
+
+/* ===== 歌词（.lrc） ===== */
+#define LYR_MAX       160
+#define LYR_TEXT_LEN  96
+
+typedef struct {
+    int  ms;                     /* 时间点，毫秒 */
+    char text[LYR_TEXT_LEN];
+} lyr_line_t;
+
+static lyr_line_t s_lyr[LYR_MAX];
+static int        s_lyr_n;      /* 0 = 这首歌没有歌词 */
+static int        s_lyr_cur = -2;   /* 已经显示到第几句，-2 = 还没算过 */
 
 /* ===== UI 控件 ===== */
 static lv_font_t  s_font_cn;
@@ -120,7 +233,22 @@ static lv_obj_t *g_status;      /* 右上角：播放中 / 已暂停 / 空闲 */
 static lv_obj_t *g_cover_icon;  /* 封面大图标 */
 static lv_obj_t *g_cover_name;  /* 封面文件名 */
 static lv_obj_t *g_cover_meta;  /* 封面补充信息 */
-static lv_obj_t *g_elapsed;     /* 已播放时长 */
+static lv_obj_t *g_lyr_prev;    /* 歌词：上一句 */
+static lv_obj_t *g_lyr_cur;     /* 歌词：当前句 */
+static lv_obj_t *g_lyr_next;    /* 歌词：下一句 */
+static lv_obj_t *g_elapsed;     /* 已播放 / 总时长 */
+static int       s_len_try;     /* 已经问过几次 get_length */
+
+/* ===== 播放进度条（音乐用，跟高亮歌词吃同一份位置数据） ===== */
+static lv_obj_t *g_bar_track;   /* 轨道：一条灰线 */
+static lv_obj_t *g_bar_fill;    /* 已播放：一段暖色 */
+static lv_obj_t *g_bar_knob;    /* 圆点：当前位置 */
+static lv_obj_t *g_bar_hit;     /* 透明热区：接按下/拖动/抬手 */
+static bool      s_bar_drag;    /* 手指正压着进度条 */
+static double    s_bar_ratio;   /* 拖动中的位置比例 0~1 */
+static double    s_bar_last = -1.0;  /* 上次画的比例，没变就不重画 */
+static int       s_lyr_press_x; /* 在歌词区按下时的横坐标，拖动算位移 */
+static double    s_lyr_press_r; /* 按下那一刻的播放比例，拖动从这儿起算 */
 static lv_obj_t *g_play_icon;   /* 播放键上的三角/暂停符号 */
 static lv_obj_t *g_list;        /* 右侧文件列表容器 */
 static lv_obj_t *g_count;       /* 列表标题右边的数量 */
@@ -133,6 +261,19 @@ static lv_obj_t *g_img_obj;     /* lv_img 或 lv_gif */
 static lv_obj_t *g_img_title;   /* 顶部文件名 */
 static lv_obj_t *g_img_index;   /* 底部 "3 / 12" */
 static int       g_img_pos;     /* 当前在第几张 */
+
+/*
+ * bmp 不走 LVGL 自带的解码器，自己把整幅图读进内存做成 lv_img_dsc_t。
+ * 原因：lv_bmp 的 decoder 是逐行喂数据的（每行缓冲高度只有 1），
+ * 而 lv_img 一旦设了 zoom 就要按整图采样（_lv_img_buf_transform 会用
+ * src_h 做越界判断）。逐行模式下 src_h == 1，缩放后采样点全越界，
+ * 全部被判成透明，界面就只剩黑底。给整图数据，缩放才成立。
+ * png 没这问题，lodepng_decode32 本来就是整图解码。
+ */
+static uint8_t    *g_bmp_buf;
+static lv_img_dsc_t g_bmp_dsc;
+
+static void bmp_free(void);
 
 /* ==================== 小工具 ==================== */
 
@@ -184,6 +325,20 @@ static void fmt_size(long sz, char *out, int len)
         snprintf(out, len, "%ldKB", sz / 1024);
     else
         snprintf(out, len, "%ldMB", sz / (1024L * 1024L));
+}
+
+/* 秒 -> mm:ss，超过一小时才补小时位，已播放标签用它 */
+static void fmt_time(double sec, char *out, int len)
+{
+    long s = (long)(sec + 0.5);
+
+    if (s < 0)
+        s = 0;
+
+    if (s >= 3600)
+        snprintf(out, len, "%ld:%02ld:%02ld", s / 3600, (s / 60) % 60, s % 60);
+    else
+        snprintf(out, len, "%02ld:%02ld", s / 60, s % 60);
 }
 
 /* 扩展名大写，列表右侧那列显示 "MP3 1.2MB" */
@@ -286,6 +441,43 @@ static int file_cmp(const void *a, const void *b)
 }
 
 /*
+ * 固定媒体目录：拿到路径，顺手保证它存在。
+ * 返回值一定指向 s_fixed_dir，UI 和扫描线程共用这一个字符串。
+ */
+static char s_fixed_dir[MEDIA_PATH_LEN];
+
+static const char *media_fixed_dir(void)
+{
+    const char *env = getenv("CAR_MEDIA_DIR");
+    struct stat st;
+
+    if (env != NULL && env[0] != '\0')
+        snprintf(s_fixed_dir, sizeof(s_fixed_dir), "%s", env);
+    else
+        snprintf(s_fixed_dir, sizeof(s_fixed_dir), "%s", MEDIA_FIXED_DIR);
+
+    if (stat(s_fixed_dir, &st) == 0 && S_ISDIR(st.st_mode))
+        return s_fixed_dir;
+
+    if (mkdir(s_fixed_dir, 0755) == 0)
+    {
+        printf("[media] 新建媒体目录 %s，往里放音视频就行\n", s_fixed_dir);
+        return s_fixed_dir;
+    }
+
+    /* 建不了（多半是文件系统只读），退到 tmp 让功能先跑起来 */
+    if (env == NULL || env[0] == '\0')
+    {
+        snprintf(s_fixed_dir, sizeof(s_fixed_dir), "%s", MEDIA_FIXED_BAK);
+        mkdir(s_fixed_dir, 0755);
+
+        printf("[media] %s 建不了，改用 %s\n", MEDIA_FIXED_DIR, s_fixed_dir);
+    }
+
+    return s_fixed_dir;
+}
+
+/*
  * 递归扫一个目录。
  * 只收普通文件，跳过隐藏文件（顺带把 "." ".." 也跳掉了）；
  * 符号链接交给 stat 去跟，深度上限保证不会被环套住。
@@ -361,6 +553,11 @@ static void *scan_worker(void *arg)
     static media_file_t buf[MEDIA_MAX_FILES];
     static char         envbuf[512];
     static const char  *roots[16];
+    /* 兜底目录：板上常见的挂载点；cwd 也扫一遍，方便直接在目录里跑 */
+    static const char  *defs[] = {
+        "/mnt/udisk", "/mnt/usb", "/mnt/sdcard", "/mnt/media", "/media",
+        "/opt/media", "/root", "/home/root", "/data", "/tmp", "."
+    };
     char   hint[MEDIA_PATH_LEN] = "";
     int    nr = 0;
     int    n = 0;
@@ -369,11 +566,21 @@ static void *scan_worker(void *arg)
 
     (void)arg;
 
-    /* 默认找板上常见的那几个挂载点；cwd 也扫一遍，方便直接在目录里跑 */
-    static const char *defs[] = {
-        "/mnt/udisk", "/mnt/usb", "/mnt/sdcard", "/mnt/media", "/media",
-        "/opt/media", "/root", "/home/root", "/data", "/tmp", "."
-    };
+    /*
+     * 固定目录优先：音视频丢进 /media 根就只扫这一层，
+     * 不会钻进 sdcard0 / udisk0 这些挂载点，也不会把配置文件当媒体。
+     * 固定目录里没东西，才退回去找 U 盘和常见挂载点。
+     */
+    {
+        const char  *fixed = media_fixed_dir();
+        struct stat  st;
+
+        if (stat(fixed, &st) == 0 && S_ISDIR(st.st_mode))
+            scan_dir(fixed, MEDIA_FIXED_DEPTH, buf, &n, MEDIA_MAX_FILES, hint);
+
+        if (n > 0)
+            goto done;
+    }
 
     env = getenv("CAR_MEDIA_DIRS");
 
@@ -413,6 +620,7 @@ static void *scan_worker(void *arg)
             break;
     }
 
+done:
     qsort(buf, (size_t)n, sizeof(media_file_t), file_cmp);
 
     pthread_mutex_lock(&s_scan_mtx);
@@ -425,7 +633,10 @@ static void *scan_worker(void *arg)
 
     pthread_mutex_unlock(&s_scan_mtx);
 
-    printf("[media] 扫描结束，共 %d 个文件，根目录 %s\n", n, hint[0] ? hint : "(无)");
+    if (hint[0] != '\0')
+        printf("[media] 扫描结束，共 %d 个文件，根目录 %s\n", n, hint);
+    else
+        printf("[media] 扫描结束，没找到文件，把音视频丢进 %s\n", media_fixed_dir());
 
     return NULL;
 }
@@ -497,6 +708,7 @@ static bool scan_pickup(void)
 static void touch_begin(void);
 static void touch_end(void);
 static void touch_poll_video(void);
+
 
 static const char *player_bin(void)
 {
@@ -585,6 +797,493 @@ static void child_reap_dying(void)
     }
 }
 
+/* ==================== mplayer stdout 读取 ==================== */
+
+static void pos_store(double sec)
+{
+    pthread_mutex_lock(&s_pos_mtx);
+    s_pos_sec = sec;
+    s_pos_ok = true;
+    pthread_mutex_unlock(&s_pos_mtx);
+}
+
+static void dur_store(double sec)
+{
+    if (sec <= 0.0)
+        return;
+
+    pthread_mutex_lock(&s_pos_mtx);
+    s_dur_sec = sec;
+    s_dur_ok = true;
+    pthread_mutex_unlock(&s_pos_mtx);
+}
+
+/* 一次取回位置和总时长，省得界面那边反复加锁 */
+static void pos_get(double *pos, double *dur)
+{
+    pthread_mutex_lock(&s_pos_mtx);
+    *pos = s_pos_ok ? s_pos_sec : s_clk_sec;
+    *dur = s_dur_ok ? s_dur_sec : 0.0;
+    pthread_mutex_unlock(&s_pos_mtx);
+}
+
+/*
+ * 兜底：mplayer 死活不回 ANS_LENGTH 时，另起一个进程把时长问出来。
+ *   mplayer -identify -vo null -ao null -frames 0 <file>
+ * 只解析文件头不真播，输出里的 ID_LENGTH= 就是秒数。
+ * 丢在子线程里跑，主线程该画界面画界面，不卡这一下。
+ */
+static void *dur_probe_thread(void *arg)
+{
+    char  *path = (char *)arg;
+    char   cmd[MEDIA_PATH_LEN + 128];
+    char   line[512];
+    FILE  *fp;
+    double d = 0.0;
+
+    snprintf(cmd, sizeof(cmd),
+             "%s -identify -vo null -ao null -frames 0 '%s' 2>/dev/null",
+             player_bin(), path);
+
+    fp = popen(cmd, "r");
+
+    if (fp != NULL)
+    {
+        while (fgets(line, sizeof(line), fp) != NULL)
+        {
+            const char *p = strstr(line, "ID_LENGTH=");
+
+            if (p != NULL)
+            {
+                d = atof(p + 10);
+                break;
+            }
+        }
+
+        pclose(fp);
+    }
+
+    if (d > 0.0)
+        dur_store(d);
+
+    free(path);
+    s_probe_busy = false;
+
+    return NULL;
+}
+
+static void dur_probe_async(const char *path)
+{
+    pthread_t tid;
+    char     *copy;
+
+    if (s_probe_busy || path == NULL)
+        return;
+
+    copy = malloc(strlen(path) + 1);
+
+    if (copy == NULL)
+        return;
+
+    strcpy(copy, path);
+    s_probe_busy = true;
+
+    if (pthread_create(&tid, NULL, dur_probe_thread, copy) == 0)
+    {
+        pthread_detach(tid);
+    }
+    else
+    {
+        s_probe_busy = false;
+        free(copy);
+    }
+}
+
+/* 一行应答：位置和总时长都在这儿收 */
+static void out_parse_line(const char *line)
+{
+    const char *p = strstr(line, "ANS_TIME_POSITION=");
+
+    if (p != NULL)
+        pos_store(atof(p + 18));
+
+    p = strstr(line, "ANS_LENGTH=");
+
+    if (p != NULL)
+        dur_store(atof(p + 11));
+
+    p = strstr(line, "ID_LENGTH=");
+
+    if (p != NULL)
+        dur_store(atof(p + 10));
+}
+
+static void *mplayer_out_thread(void *arg)
+{
+    int     fd = (int)(intptr_t)arg;
+    char    buf[512];
+    char    line[512];
+    int     ln = 0;
+    size_t  i;
+    ssize_t r;
+
+    while (s_out_run)
+    {
+        struct pollfd pfd;
+        int pr;
+
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+
+        /* 200ms 一次轮询，既能及时收应答，又能及时看到退出标志 */
+        pr = poll(&pfd, 1, 200);
+
+        if (pr <= 0)
+            continue;
+
+        r = read(fd, buf, sizeof(buf));
+
+        if (r <= 0)
+            break;      /* 子进程走了，管道那头关了 */
+
+        for (i = 0; i < (size_t)r; i++)
+        {
+            char c = buf[i];
+
+            if (c == '\n')
+            {
+                line[ln] = '\0';
+                ln = 0;
+                out_parse_line(line);
+            }
+            else if (ln < (int)sizeof(line) - 1)
+            {
+                line[ln++] = c;
+            }
+        }
+    }
+
+    if (fd >= 0)
+        close(fd);
+
+    if (s_out_fd == fd)
+        s_out_fd = -1;
+
+    s_out_thread = false;
+
+    return NULL;
+}
+
+/*
+ * 停读线程：把 s_out_run 置 false，等线程自己退出。
+ *
+ * 读线程的 poll 带 200ms 超时，每轮都会回来看一次 s_out_run，
+ * 所以标志一置，最迟 200ms 线程就会自己走掉，这里等 300ms 留足余量。
+ *
+ * 注意别想着用 shutdown() 去"叫醒" poll —— 这个 fd 是 pipe() 造出来的
+ * 管道读端，不是 socket，shutdown 会返回 ENOTSOCK 且什么也不做。
+ *
+ * fd 由线程自己 close：主线程要是抢先 close 了，新管道可能拿到同一个
+ * fd 号，旧线程就会读到新播放器的输出。
+ */
+static void out_thread_stop(void)
+{
+    int i;
+
+    if (!s_out_thread)
+    {
+        if (s_out_fd >= 0)
+        {
+            close(s_out_fd);
+            s_out_fd = -1;
+        }
+
+        return;
+    }
+
+    s_out_run = false;
+
+    for (i = 0; i < 300 && s_out_thread; i++)
+        usleep(1000);
+}
+
+/* ==================== 歌词 ==================== */
+
+/*
+ * 解析一个 [mm:ss.xx] 时间标签，成功返回 true 并把指针推到 ']' 之后。
+ * 分号写法 [mm:ss:xx] 也认，有些老 LRC 是这么存的。
+ */
+static bool lrc_tag(char **pp, int *ms)
+{
+    const char *p = *pp;
+    int mm = 0;
+    int ss = 0;
+    int frac = 0;
+    int fl = 0;
+
+    if (*p != '[')
+        return false;
+
+    p++;
+
+    if (!isdigit((unsigned char)*p))
+        return false;
+
+    while (isdigit((unsigned char)*p))
+    {
+        mm = mm * 10 + (*p - '0');
+        p++;
+    }
+
+    if (*p != ':')
+        return false;
+
+    p++;
+
+    while (isdigit((unsigned char)*p))
+    {
+        ss = ss * 10 + (*p - '0');
+        p++;
+    }
+
+    if (*p == '.' || *p == ':')
+    {
+        p++;
+
+        while (isdigit((unsigned char)*p) && fl < 3)
+        {
+            frac = frac * 10 + (*p - '0');
+            p++;
+            fl++;
+        }
+
+        /* ".5" 是十分之五秒，".12" 是百分之十二秒，统一补到毫秒 */
+        while (fl < 3)
+        {
+            frac *= 10;
+            fl++;
+        }
+    }
+
+    if (*p != ']')
+        return false;
+
+    p++;
+
+    *ms = ((mm * 60) + ss) * 1000 + frac;
+    *pp = p;
+
+    return true;
+}
+
+static int lrc_cmp(const void *a, const void *b)
+{
+    const lyr_line_t *x = (const lyr_line_t *)a;
+    const lyr_line_t *y = (const lyr_line_t *)b;
+
+    return x->ms - y->ms;
+}
+
+static void lyric_apply(bool on);
+
+static void lyric_clear(void)
+{
+    s_lyr_n = 0;
+    s_lyr_cur = -2;
+}
+
+/*
+ * 读同名 .lrc：把媒体文件扩展名换成 .lrc 再打开。
+ * 找不到就保持"无歌词"，界面上还是原来的封面。
+ */
+static void lyric_load(const char *media)
+{
+    char  path[MEDIA_PATH_LEN + 8];
+    FILE *fp = NULL;
+    char  line[512];
+    int   n = 0;
+    int   base;
+
+    lyric_clear();
+
+    {
+        const char *dot = strrchr(media, '.');
+
+        base = (dot != NULL) ? (int)(dot - media) : (int)strlen(media);
+    }
+
+    if (base <= 0 || base >= MEDIA_PATH_LEN)
+        return;
+
+    snprintf(path, sizeof(path), "%.*s.lrc", base, media);
+    fp = fopen(path, "r");
+
+    if (fp == NULL)
+    {
+        snprintf(path, sizeof(path), "%.*s.LRC", base, media);
+        fp = fopen(path, "r");
+    }
+
+    if (fp == NULL)
+        return;
+
+    while (n < LYR_MAX && fgets(line, sizeof(line), fp) != NULL)
+    {
+        char *p = line;
+        int   stamp[16];
+        int   ns = 0;
+        char  text[LYR_TEXT_LEN];
+        char *q;
+        char *e;
+        int   k;
+
+        /* 有些文件带 BOM，第一个字符会被吃掉，时间标签就认不出来了 */
+        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+            (unsigned char)p[2] == 0xBF)
+            p += 3;
+
+        while (ns < 16 && lrc_tag(&p, &stamp[ns]))
+            ns++;
+
+        if (ns == 0)
+            continue;   /* [ti:] [ar:] [by:] 这些元信息直接跳过 */
+
+        q = p;
+
+        while (*q == ' ' || *q == '\t')
+            q++;
+
+        e = q + strlen(q);
+
+        while (e > q && (e[-1] == '\n' || e[-1] == '\r' ||
+                         e[-1] == ' '  || e[-1] == '\t'))
+            e--;
+
+        *e = '\0';
+
+        if (*q == '\0')
+            continue;   /* 空行 = 间奏，不显示 */
+
+        snprintf(text, sizeof(text), "%s", q);
+
+        /*
+         * 一行挂多个时间戳（副歌重复出现），每个都要单独存一条，
+         * 不然副歌只在第一次出现的地方显示。
+         */
+        for (k = 0; k < ns && n < LYR_MAX; k++)
+        {
+            s_lyr[n].ms = stamp[k];
+            snprintf(s_lyr[n].text, LYR_TEXT_LEN, "%s", text);
+            n++;
+        }
+    }
+
+    fclose(fp);
+
+    if (n <= 0)
+        return;
+
+    qsort(s_lyr, (size_t)n, sizeof(lyr_line_t), lrc_cmp);
+    s_lyr_n = n;
+
+    printf("[media] 加载歌词 %s，共 %d 句\n", path, n);
+}
+
+/* 有歌词：藏起封面图标，把三行歌词露出来；没歌词：恢复封面 */
+static void lyric_apply(bool on)
+{
+    if (g_lyr_cur == NULL)
+        return;
+
+    if (on)
+    {
+        lv_obj_add_flag(g_cover_icon, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(g_cover_meta, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(g_cover_name, LV_ALIGN_TOP_MID, 0, 6);
+
+        lv_obj_clear_flag(g_lyr_prev, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(g_lyr_cur, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(g_lyr_next, LV_OBJ_FLAG_HIDDEN);
+    }
+    else
+    {
+        lv_obj_clear_flag(g_cover_icon, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(g_cover_meta, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(g_cover_name, LV_ALIGN_CENTER, 0, 16);
+
+        lv_obj_add_flag(g_lyr_prev, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(g_lyr_cur, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(g_lyr_next, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void lyric_show(int idx)
+{
+    char prev[LYR_TEXT_LEN] = "";
+    char next[LYR_TEXT_LEN] = "";
+
+    s_lyr_cur = idx;
+
+    if (idx >= 0 && idx < s_lyr_n)
+    {
+        if (idx > 0)
+            snprintf(prev, sizeof(prev), "%s", s_lyr[idx - 1].text);
+
+        if (idx + 1 < s_lyr_n)
+            snprintf(next, sizeof(next), "%s", s_lyr[idx + 1].text);
+
+        label_set_if(g_lyr_cur, s_lyr[idx].text);
+    }
+    else
+    {
+        label_set_if(g_lyr_cur, "♪");
+    }
+
+    label_set_if(g_lyr_prev, prev);
+    label_set_if(g_lyr_next, next);
+}
+
+/* 每轮 UI 同步调一次：按当前播放位置算该显示第几句 */
+static void lyric_tick(void)
+{
+    double pos;
+    int    i;
+    int    idx = -1;
+
+    if (s_lyr_n <= 0)
+        return;
+
+    if (s_pid <= 0)
+    {
+        if (s_lyr_cur != -2)
+            lyric_show(-1);
+
+        return;
+    }
+
+    pthread_mutex_lock(&s_pos_mtx);
+
+    /*
+     * 优先用 mplayer 应答的位置；它要是压根不回答（-really-quiet 下
+     * 有些版本会把 ANS_ 也吞掉），就退回秒表估算 —— 歌词宁可差半秒，
+     * 也不能整首歌停在第一句。
+     */
+    pos = (s_pos_ok ? s_pos_sec : s_clk_sec) * 1000.0;
+    pthread_mutex_unlock(&s_pos_mtx);
+
+    for (i = 0; i < s_lyr_n; i++)
+    {
+        if ((double)s_lyr[i].ms <= pos)
+            idx = i;
+        else
+            break;
+    }
+
+    if (idx != s_lyr_cur)
+        lyric_show(idx);
+}
+
 static void player_stop(void)
 {
     if (s_pid <= 0)
@@ -607,12 +1306,26 @@ static void player_stop(void)
         s_in_fd = -1;
     }
 
+    out_thread_stop();
+
     child_push_dying(s_pid, s_video_live);
 
     s_pid = -1;
     s_paused = false;
     s_playing = -1;
     s_stop_req = false;
+
+    pthread_mutex_lock(&s_pos_mtx);
+    s_dur_sec = 0.0;
+    s_dur_ok  = false;
+    pthread_mutex_unlock(&s_pos_mtx);
+
+    lyric_clear();
+    lyric_apply(false);
+
+    /* 视频的进度条和触摸监听一起收掉，别把 mmap 和 input 设备攥着 */
+    fbv_close();
+    touch_end();
 
     /* 视频进程还占着屏幕，s_video_live 保持到它真正退出（见 child_reap_dying） */
     printf("[media] 停止播放\n");
@@ -621,7 +1334,8 @@ static void player_stop(void)
 static void player_start(int idx)
 {
     media_file_t *f;
-    int   pfd[2];
+    int   pfd[2];      /* stdin：发 slave 命令 */
+    int   ofd[2];      /* stdout：收 ANS_TIME_POSITION 应答 */
     pid_t pid;
 
     if (idx < 0 || idx >= s_count)
@@ -643,12 +1357,23 @@ static void player_start(int idx)
         return;
     }
 
+    if (pipe(ofd) != 0)
+    {
+        close(pfd[0]);
+        close(pfd[1]);
+        printf("[media] 管道创建失败: %s\n", strerror(errno));
+        snprintf(s_hint, sizeof(s_hint), "管道创建失败");
+        return;
+    }
+
     pid = fork();
 
     if (pid < 0)
     {
         close(pfd[0]);
         close(pfd[1]);
+        close(ofd[0]);
+        close(ofd[1]);
         printf("[media] fork 失败: %s\n", strerror(errno));
         snprintf(s_hint, sizeof(s_hint), "fork 失败");
         return;
@@ -658,34 +1383,53 @@ static void player_start(int idx)
     {
         /*
          * 子进程：
-         *   stdin 接管道（slave 模式从这里收 pause/quit 命令）
-         *   stdout/stderr 丢 /dev/null —— mplayer 话太多，别把终端刷满
+         *   stdin 接管道（slave 模式从这里收 pause/quit/get_time_pos 命令）
+         *   stdout 接另一根管道（ANS_ 应答要读出来对歌词，不能丢 /dev/null）
+         *   stderr 默认丢 /dev/null，可用 MEDIA_MPLAYER_LOG 改成写文件
          * 参数表在 fork 之后填，栈上是本进程的副本，execv 之前都有效。
          */
         const char *argv[24];
         char vol[16];
         int  n = 0;
-        int  nul;
 
         dup2(pfd[0], 0);
+        dup2(ofd[1], 1);
 
-        nul = open("/dev/null", O_WRONLY);
-
-        if (nul >= 0)
+        /*
+         * stderr 默认丢 /dev/null，不然 mplayer 的告警会把串口刷满。
+         * 但放不出声/黑屏时，唯一的线索就在它上面，所以留个开关：
+         *   MEDIA_MPLAYER_LOG=/tmp/mplayer.log ./demo ...
+         * 设了就写文件，跑完 cat 一下就能看到"打不开 fb0""不支持的编码"这类真话。
+         */
         {
-            dup2(nul, 1);
-            dup2(nul, 2);
-            close(nul);
+            const char *log = getenv("MEDIA_MPLAYER_LOG");
+            int err_fd = -1;
+
+            if (log != NULL && log[0] != '\0')
+                err_fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+            if (err_fd < 0)
+                err_fd = open("/dev/null", O_WRONLY);
+
+            if (err_fd >= 0)
+            {
+                dup2(err_fd, 2);
+                close(err_fd);
+            }
         }
 
         close(pfd[0]);
         close(pfd[1]);
+        close(ofd[0]);
+        close(ofd[1]);
 
         argv[n++] = player_bin();
         argv[n++] = "-slave";
         argv[n++] = "-really-quiet";
         argv[n++] = "-nojoystick";
         argv[n++] = "-nolirc";
+        /* 顺手把文件头信息打到 stdout：ID_LENGTH 就是总时长，时长标签要用 */
+        argv[n++] = "-identify";
 
         if (f->kind == MK_VIDEO)
         {
@@ -697,6 +1441,8 @@ static void player_start(int idx)
             argv[n++] = "scale=1024:600";
             /* 软解 720p 会掉帧，让它主动丢帧保音画同步 */
             argv[n++] = "-framedrop";
+
+            /* 全屏时 mplayer 独占 /dev/fb0、LVGL 不刷新 —— 进度条得自己写显存（见 vbar_*） */
         }
 
         snprintf(vol, sizeof(vol), "%d", media_volume());
@@ -711,14 +1457,42 @@ static void player_start(int idx)
     }
 
     close(pfd[0]);
+    close(ofd[1]);
 
     s_in_fd    = pfd[1];
+    s_out_fd   = ofd[0];
+    s_out_run  = true;
+
+    pthread_mutex_lock(&s_pos_mtx);
+    s_pos_sec = 0.0;
+    s_pos_ok  = false;
+    s_clk_sec = 0.0;
+    s_dur_sec = 0.0;
+    s_dur_ok  = false;
+    pthread_mutex_unlock(&s_pos_mtx);
+
+    s_len_try   = 0;
+
+    s_out_thread = true;
+
+    if (pthread_create(&s_out_tid, NULL, mplayer_out_thread,
+                       (void *)(intptr_t)ofd[0]) == 0)
+    {
+        pthread_detach(s_out_tid);
+    }
+    else
+    {
+        printf("[media] 读应答线程创建失败，歌词不会跟拍\n");
+        s_out_thread = false;
+        close(ofd[0]);
+        s_out_fd = -1;
+    }
+
     s_pid      = pid;
     s_paused   = false;
     s_stop_req = false;
     s_exec_fail = false;
     s_playing  = idx;
-    s_started  = time(NULL);
     s_vol_sent = media_volume();   /* -volume 已经带上去了，别在下一轮又重发一遍 */
     s_hint[0]  = '\0';
 
@@ -732,7 +1506,23 @@ static void player_start(int idx)
          * 视频刚起一帧就自己关了。
          */
         touch_begin();
+
+        /*
+         * 顺手把 /dev/fb0 映射进来，用来在视频上叠进度条。
+         * 映射失败不影响播放，只是没进度条。
+         * 这里故意不弹进度条：视频正在放的时候弹出来，mplayer 每一帧都会
+         * 把它刷掉，看着就是"进度条和视频打架"。等用户点一下画面（那一
+         * 下会顺手暂停），画面定格了再把进度条画上去。
+         */
+        s_vbar_paused = false;
+        s_vbar_seeked = false;
+
+        fbv_open();
     }
+
+    /* 同名 .lrc 存在就切到歌词显示，没有就还是封面 */
+    lyric_load(f->path);
+    lyric_apply(s_lyr_n > 0);
 
     printf("[media] 播放 %s\n", f->path);
 }
@@ -747,6 +1537,23 @@ static bool player_toggle_pause(void)
         return false;
 
     s_paused = !s_paused;
+
+    return true;
+}
+
+/* 把播放器摆到指定的播放/暂停状态；已经就是这个状态就一个字节都不发 */
+static bool player_set_paused(bool want)
+{
+    if (s_pid <= 0 || s_in_fd < 0)
+        return false;
+
+    if (s_paused == want)
+        return true;
+
+    if (write(s_in_fd, "pause\n", 6) < 0)
+        return false;
+
+    s_paused = want;
 
     return true;
 }
@@ -784,6 +1591,10 @@ static bool player_reap(void)
     {
         s_video_live = false;
         s_repaint = true;      /* 屏幕上还是视频最后一帧，整屏重画一遍 */
+
+        /* 视频自己放完了，进度条的 mmap 和触摸设备也一起放掉 */
+        fbv_close();
+        touch_end();
     }
 
     if (WIFEXITED(st) && WEXITSTATUS(st) == 127)
@@ -797,6 +1608,452 @@ static bool player_reap(void)
     {
         printf("[media] 播放器退出，code=%d\n", WEXITSTATUS(st));
     }
+
+    return true;
+}
+
+/* ==================== 视频进度条：直写帧缓冲 ==================== */
+/*
+ * 同学给的思路：进度条动画浮在全屏视频上，底下铺一条深色控制带，手指按
+ * 在带上就是拖进度。因为视频期间 LVGL 不刷新，这里只能绕过 LVGL 直接
+ * 往显存里写像素 —— mplayer 的 fbdev2 和我们映射的是同一块 /dev/fb0。
+ *
+ * 淡色/半透明在裸写显存里做不出来（没有 alpha 混合），所以用"深色底带
+ * + 低亮度轨道 + 暖色进度"来接近车机那种不刺眼的效果。
+ */
+
+static uint16_t fbv_rgb565(uint32_t c)
+{
+    return (uint16_t)((((c >> 19) & 0x1F) << 11) |
+                      (((c >> 10) & 0x3F) << 5)  |
+                      ((c >>  3) & 0x1F));
+}
+
+static bool fbv_open(void)
+{
+    struct fb_fix_screeninfo finfo;
+    struct fb_var_screeninfo vinfo;
+
+    if (s_fbv_mem != NULL)
+        return true;
+
+    s_fbv_fd = open("/dev/fb0", O_RDWR);
+
+    if (s_fbv_fd < 0)
+    {
+        printf("[media] 打不开 /dev/fb0，视频进度条不显示\n");
+        return false;
+    }
+
+    if (ioctl(s_fbv_fd, FBIOGET_FSCREENINFO, &finfo) < 0 ||
+        ioctl(s_fbv_fd, FBIOGET_VSCREENINFO, &vinfo) < 0)
+    {
+        printf("[media] 读屏参失败，视频进度条不显示\n");
+        close(s_fbv_fd);
+        s_fbv_fd = -1;
+        return false;
+    }
+
+    s_fbv_w    = (int)vinfo.xres;
+    s_fbv_h    = (int)vinfo.yres;
+    s_fbv_bpp  = (int)vinfo.bits_per_pixel;
+    s_fbv_line = (size_t)finfo.line_length;
+    s_fbv_size = (size_t)finfo.smem_len;
+
+    if (s_fbv_bpp != 16 && s_fbv_bpp != 24 && s_fbv_bpp != 32)
+    {
+        printf("[media] 屏是 %dbpp，进度条只认 16/24/32\n", s_fbv_bpp);
+        close(s_fbv_fd);
+        s_fbv_fd = -1;
+        return false;
+    }
+
+    s_fbv_mem = (uint8_t *)mmap(NULL, s_fbv_size, PROT_READ | PROT_WRITE,
+                                MAP_SHARED, s_fbv_fd, 0);
+
+    if (s_fbv_mem == MAP_FAILED)
+    {
+        s_fbv_mem = NULL;
+        close(s_fbv_fd);
+        s_fbv_fd = -1;
+        printf("[media] mmap /dev/fb0 失败，视频进度条不显示\n");
+        return false;
+    }
+
+    printf("[media] 视频进度条接管帧缓冲 %dx%d %dbpp\n",
+           s_fbv_w, s_fbv_h, s_fbv_bpp);
+
+    return true;
+}
+
+static void fbv_close(void)
+{
+    s_vbar_on     = false;
+    s_vbar_drag   = false;
+    s_vbar_hold   = false;
+    s_vbar_saved  = false;
+    s_vbar_paused = false;
+    s_vbar_seeked = false;
+    s_vbar_pend_ratio = 0.0;
+    s_vbar_ready_at = 0;
+
+    if (s_vbar_bak != NULL)
+    {
+        free(s_vbar_bak);
+        s_vbar_bak = NULL;
+    }
+
+    if (s_fbv_mem != NULL)
+    {
+        munmap(s_fbv_mem, s_fbv_size);
+        s_fbv_mem = NULL;
+    }
+
+    if (s_fbv_fd >= 0)
+    {
+        close(s_fbv_fd);
+        s_fbv_fd = -1;
+    }
+}
+
+/* 画一个实心矩形。32bpp 走逐行循环，别一个像素一个像素 memcpy */
+static void fbv_rect(int x, int y, int w, int h, uint32_t c)
+{
+    int j;
+
+    if (s_fbv_mem == NULL || w <= 0 || h <= 0)
+        return;
+
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > s_fbv_w) w = s_fbv_w - x;
+    if (y + h > s_fbv_h) h = s_fbv_h - y;
+
+    if (w <= 0 || h <= 0)
+        return;
+
+    if (s_fbv_bpp == 32)
+    {
+        uint32_t *base   = (uint32_t *)s_fbv_mem;
+        size_t    stride = s_fbv_line / sizeof(uint32_t);
+
+        for (j = 0; j < h; j++)
+        {
+            uint32_t *row = base + (size_t)(y + j) * stride + (size_t)x;
+            int       i;
+
+            for (i = 0; i < w; i++)
+                row[i] = c;
+        }
+    }
+    else if (s_fbv_bpp == 16)
+    {
+        uint16_t *base   = (uint16_t *)s_fbv_mem;
+        uint16_t  v      = fbv_rgb565(c);
+        size_t    stride = s_fbv_line / sizeof(uint16_t);
+
+        for (j = 0; j < h; j++)
+        {
+            uint16_t *row = base + (size_t)(y + j) * stride + (size_t)x;
+            int       i;
+
+            for (i = 0; i < w; i++)
+                row[i] = v;
+        }
+    }
+    else
+    {
+        for (j = 0; j < h; j++)
+        {
+            uint8_t *row = s_fbv_mem + (size_t)(y + j) * s_fbv_line +
+                           (size_t)x * 3;
+            int      i;
+
+            for (i = 0; i < w; i++)
+            {
+                row[i * 3 + 0] = (uint8_t)(c & 0xFF);
+                row[i * 3 + 1] = (uint8_t)((c >> 8) & 0xFF);
+                row[i * 3 + 2] = (uint8_t)((c >> 16) & 0xFF);
+            }
+        }
+    }
+}
+
+/* 滑块那个小圆点 */
+static void fbv_disc(int cx, int cy, int r, uint32_t c)
+{
+    int x, y;
+
+    for (y = -r; y <= r; y++)
+        for (x = -r; x <= r; x++)
+            if (x * x + y * y <= r * r)
+                fbv_rect(cx + x, cy + y, 1, 1, c);
+}
+
+/* 显存里没有字体，退出键那个 ✕ 只能用像素堆出来：两条 45° 的短线 */
+static void fbv_x(int cx, int cy, int r, uint32_t c)
+{
+    int i;
+
+    for (i = -r; i <= r; i++)
+    {
+        fbv_rect(cx + i, cy + i, 2, 2, c);
+        fbv_rect(cx + i, cy - i, 2, 2, c);
+    }
+}
+
+/* 底带会被进度条盖住，先整条存下来，收起来时按需还原 */
+static bool vbar_backup(void)
+{
+    size_t row = (size_t)s_fbv_w * (size_t)(s_fbv_bpp / 8);
+    int    y0  = s_fbv_h - VBAR_BAND_H;
+    int    j;
+
+    if (s_fbv_mem == NULL || s_vbar_saved)
+        return true;
+
+    if (s_vbar_bak == NULL)
+    {
+        s_vbar_bak = (uint8_t *)malloc(row * (size_t)VBAR_BAND_H);
+
+        if (s_vbar_bak == NULL)
+            return false;
+    }
+
+    for (j = 0; j < VBAR_BAND_H; j++)
+        memcpy(s_vbar_bak + (size_t)j * row,
+               s_fbv_mem + (size_t)(y0 + j) * s_fbv_line,
+               row);
+
+    s_vbar_saved = true;
+
+    return true;
+}
+
+static void vbar_restore(void)
+{
+    size_t row = (size_t)s_fbv_w * (size_t)(s_fbv_bpp / 8);
+    int    y0  = s_fbv_h - VBAR_BAND_H;
+    int    j;
+
+    if (!s_vbar_saved || s_vbar_bak == NULL || s_fbv_mem == NULL)
+        return;
+
+    for (j = 0; j < VBAR_BAND_H; j++)
+        memcpy(s_fbv_mem + (size_t)(y0 + j) * s_fbv_line,
+               s_vbar_bak + (size_t)j * row,
+               row);
+
+    s_vbar_saved = false;
+}
+
+/* 屏幕横坐标 -> 进度比例 */
+static double vbar_ratio_at(int x)
+{
+    int    tw = s_fbv_w - VBAR_PAD_X * 2;
+    double r;
+
+    if (tw <= 0)
+        return 0.0;
+
+    r = (double)(x - VBAR_PAD_X) / (double)tw;
+
+    if (r < 0.0) r = 0.0;
+    if (r > 1.0) r = 1.0;
+
+    return r;
+}
+
+static void vbar_draw(void)
+{
+    int    y0 = s_fbv_h - VBAR_BAND_H;
+    int    tw = s_fbv_w - VBAR_PAD_X * 2;
+    int    ty = y0 + VBAR_BAND_H - 20;   /* 轨道竖向位置 */
+    int    fw;
+    double ratio = 0.0;
+
+    if (s_fbv_mem == NULL || !s_vbar_on || tw <= 0)
+        return;
+
+    /* 还没到落笔时刻：mplayer 正在吐最后几帧，这时候画上去只会被盖掉 */
+    if ((int32_t)(lv_tick_get() - s_vbar_ready_at) < 0)
+        return;
+
+    /* 底带：跟主页同一套米白配色，不刺眼 */
+    fbv_rect(0, y0, s_fbv_w, VBAR_BAND_H, 0xF4F2EF);
+
+    /* 轨道 */
+    fbv_rect(VBAR_PAD_X, ty, tw, VBAR_TRACK_H, 0xE3DED8);
+
+    if (s_vbar_drag || s_vbar_hold)
+    {
+        ratio = s_vbar_drag_ratio;   /* 拖着的时候跟着手指，抬手后停在目标位置 */
+    }
+    else
+    {
+        double pos, dur;
+
+        pos_get(&pos, &dur);
+
+        if (dur > 0.0)
+            ratio = pos / dur;
+    }
+
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+
+    fw = (int)((double)tw * ratio);
+
+    if (fw > 0)
+        fbv_rect(VBAR_PAD_X, ty, fw, VBAR_TRACK_H, 0xC08A3E);
+
+    /* 圆点：外圈琥珀、内芯白，压在米白底带和琥珀填充上都看得见 */
+    fbv_disc(VBAR_PAD_X + fw, ty + VBAR_TRACK_H / 2, 9, 0xC08A3E);
+    fbv_disc(VBAR_PAD_X + fw, ty + VBAR_TRACK_H / 2, 6, 0xFFFFFF);
+
+    /*
+     * 右侧单独留一格 ✕ 当退出键。
+     * 全屏视频没有别的出口，第二下点画面已经改成"收起进度条继续放"了，
+     * 想退出只能点这个明确位置，不容易误触。
+     */
+    fbv_x(s_fbv_w - VBAR_CLOSE_W / 2, ty + VBAR_TRACK_H / 2, 9, 0x8A8580);
+}
+
+static void vbar_show(void)
+{
+    if (s_fbv_mem == NULL || s_pid <= 0)
+        return;
+
+    if (!s_vbar_on)
+    {
+        /*
+         * 关键一步：先把画面按停，再把进度条画上去。
+         * 视频在放的时候 mplayer 每帧都把整块 /dev/fb0 刷一遍，我们写进去的
+         * 像素活不过一帧 —— 这就是"进度条和视频打架"的根。暂停之后 mplayer
+         * 不再刷屏，进度条才能稳稳浮在画面上。
+         */
+        s_vbar_paused = !s_paused;
+
+        if (s_vbar_paused)
+            player_set_paused(true);
+
+        /*
+         * 刚把 pause 发出去，mplayer 手里还压着一两帧没吐完，这会儿落笔
+         * 立刻会被它盖掉，看着就是"刚弹出来闪一下"。等它彻底停了再画，
+         * 只差一百多毫秒，手感上就是"视频定格 → 进度条浮上来"。
+         */
+        s_vbar_ready_at = lv_tick_get() +
+                          (s_vbar_paused ? VBAR_SETTLE_MS : 0);
+
+        vbar_backup();
+
+        s_vbar_seeked = false;
+        s_vbar_on     = true;
+    }
+
+    s_vbar_hide_at   = lv_tick_get() + VBAR_IDLE_MS;
+    s_vbar_next_draw = s_vbar_ready_at;
+
+    vbar_draw();
+}
+
+/*
+ * 收起来。如果这次是进度条把视频按停的，就顺手恢复播放 ——
+ * mplayer 一开画就把底带刷干净了，不用我们自己还原像素。
+ */
+static void vbar_hide(void)
+{
+    bool   pend  = s_vbar_hold;
+    double ratio = s_vbar_pend_ratio;
+
+    if (!s_vbar_on)
+        return;
+
+    s_vbar_on         = false;
+    s_vbar_drag       = false;
+    s_vbar_hold       = false;
+    s_vbar_pend_ratio = 0.0;
+
+    if (pend)
+    {
+        /*
+         * 拖完攒下的那一跳在这儿执行，顺序是"先恢复播放、再 seek"。
+         * 暂停状态下 seek，有的 mplayer 会自己把 pause 摘掉开始放，我们这边
+         * 还记着"暂停"，退场时再补一发 toggle 反而把它按死了 —— 表现就是
+         * "进度条消失，视频也停了"。先 resume 再 seek，播放状态全程确定。
+         */
+        if (s_vbar_paused && s_pid > 0)
+        {
+            s_vbar_paused = false;
+            player_set_paused(false);
+        }
+
+        if (player_seek_ratio(ratio))
+            s_vbar_seeked = true;
+
+        /* 跳完 mplayer 会把新的一帧画上去，底带自然被刷干净，备份作废 */
+        s_vbar_saved  = false;
+        s_vbar_seeked = false;
+
+        return;
+    }
+
+    if (s_vbar_paused && s_pid > 0)
+    {
+        s_vbar_paused = false;
+        player_set_paused(false);
+    }
+    else if (s_pid > 0 && s_paused)
+    {
+        /*
+         * 用户本来就是暂停着看的：mplayer 不会再整帧重绘。
+         * 刚 seek 过的话它已经把新的一帧画上去了，底带是干净的，什么都不用做；
+         * 没 seek 过就得把备份的像素贴回去。
+         */
+        if (s_vbar_seeked)
+            s_vbar_saved = false;
+        else
+            vbar_restore();
+    }
+    else
+    {
+        s_vbar_saved = false;   /* 马上要恢复播放，下一帧 mplayer 自己会刷掉 */
+    }
+
+    s_vbar_seeked = false;
+}
+
+/* 跳到整段的 ratio 处。seek 之后本地位置立刻改过去，歌词才不会慢半拍 */
+static bool player_seek_ratio(double ratio)
+{
+    char   cmd[64];
+    double pos, dur, target;
+
+    if (s_pid <= 0 || s_in_fd < 0)
+        return false;
+
+    pos_get(&pos, &dur);
+
+    if (dur <= 0.0)
+        return false;
+
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+
+    target = ratio * dur;
+
+    snprintf(cmd, sizeof(cmd), "seek %.2f 2\n", target);
+
+    if (write(s_in_fd, cmd, strlen(cmd)) < 0)
+        return false;
+
+    pthread_mutex_lock(&s_pos_mtx);
+    s_pos_sec = target;
+    s_pos_ok  = true;
+    s_clk_sec = target;
+    pthread_mutex_unlock(&s_pos_mtx);
+
+    printf("[media] 跳转到 %.1f 秒\n", target);
 
     return true;
 }
@@ -867,10 +2124,79 @@ static void touch_drain(void)
     }
 }
 
+/* 读出触摸屏原始量程，后面要把原始坐标换算成屏幕像素 */
+static void touch_read_abs(int fd)
+{
+    struct input_absinfo ai;
+
+    s_abs_x_min = s_abs_x_max = 0;
+    s_abs_y_min = s_abs_y_max = 0;
+
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ai) == 0)
+    {
+        s_abs_x_min = ai.minimum;
+        s_abs_x_max = ai.maximum;
+    }
+
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ai) == 0)
+    {
+        s_abs_y_min = ai.minimum;
+        s_abs_y_max = ai.maximum;
+    }
+
+    if (s_abs_x_max <= s_abs_x_min &&
+        ioctl(fd, EVIOCGABS(ABS_X), &ai) == 0)
+    {
+        s_abs_x_min = ai.minimum;
+        s_abs_x_max = ai.maximum;
+    }
+
+    if (s_abs_y_max <= s_abs_y_min &&
+        ioctl(fd, EVIOCGABS(ABS_Y), &ai) == 0)
+    {
+        s_abs_y_min = ai.minimum;
+        s_abs_y_max = ai.maximum;
+    }
+}
+
+static int touch_map_x(int raw)
+{
+    if (s_fbv_w <= 0)
+        return raw;
+
+    if (s_abs_x_max > s_abs_x_min)
+        return (int)((long)(raw - s_abs_x_min) * (s_fbv_w - 1) /
+                     (s_abs_x_max - s_abs_x_min));
+
+    return raw;
+}
+
+static int touch_map_y(int raw)
+{
+    if (s_fbv_h <= 0)
+        return raw;
+
+    if (s_abs_y_max > s_abs_y_min)
+        return (int)((long)(raw - s_abs_y_min) * (s_fbv_h - 1) /
+                     (s_abs_y_max - s_abs_y_min));
+
+    return raw;
+}
+
 static void touch_begin(void)
 {
     s_touch_fd = touch_open_dev();
+
+    if (s_touch_fd < 0)
+        return;
+
+    touch_read_abs(s_touch_fd);
     touch_drain();
+
+    s_touch_x      = -1;
+    s_touch_y      = -1;
+    s_touch_down   = false;
+    s_vbar_exit    = false;
 }
 
 static void touch_end(void)
@@ -880,9 +2206,100 @@ static void touch_end(void)
         close(s_touch_fd);
         s_touch_fd = -1;
     }
+
+    s_touch_down = false;
+    s_touch_pending = false;
+    s_vbar_drag  = false;
+    s_vbar_hold  = false;
+    s_vbar_pend_ratio = 0.0;
 }
 
-/* 视频在放的时候，点一下屏幕就退出 —— 不然全屏之后没有别的入口能回到界面 */
+/* 按下之后要等坐标到手才知道按在哪儿：有的触摸屏先报 BTN_TOUCH 再报坐标 */
+static void vbar_touch_decide(void)
+{
+    int y0 = s_fbv_h - VBAR_BAND_H;
+
+    if (!s_touch_pending)
+        return;
+
+    if (s_touch_x < 0 || s_touch_y < 0)
+        return;
+
+    s_touch_pending = false;
+
+    if (s_touch_y >= y0 && s_touch_y <= s_fbv_h)
+    {
+        /* 底带最右边那一格是 ✕ 退出键，别当拖动 */
+        if (s_vbar_on && s_touch_x >= s_fbv_w - VBAR_CLOSE_W)
+        {
+            s_vbar_exit = true;
+            return;
+        }
+
+        s_vbar_drag       = true;
+        s_vbar_drag_ratio = vbar_ratio_at(s_touch_x);
+        vbar_show();
+    }
+    else if (!s_vbar_on)
+    {
+        vbar_show();     /* 第一下：暂停 + 叫出进度条，画面定格了就不打架 */
+    }
+    else
+    {
+        vbar_hide();     /* 第二下：收起进度条，继续播放 */
+    }
+}
+
+/* 按下：落在底带上 = 拖进度；落在画面上 = 暂停并显示进度条 / 再点收起继续 */
+static void vbar_touch_down(void)
+{
+    if (s_touch_down)
+        return;
+
+    s_touch_down    = true;
+    s_touch_pending = true;
+
+    vbar_touch_decide();      /* 坐标已经先到的驱动，这一下就直接判定 */
+}
+
+/* 抬手：拖过的位置先停在那儿给人看，过一会儿再收条并跳过去 */
+static void vbar_touch_up(void)
+{
+    if (!s_touch_down)
+        return;
+
+    s_touch_down    = false;
+    s_touch_pending = false;
+
+    if (s_vbar_drag)
+    {
+        s_vbar_drag = false;
+
+        /*
+         * 手一抬就收条太快了，眼睛还没跟上就没了。这里先不跳也不收：
+         * 进度条停在目标位置上待 VBAR_LINGER_MS，画面还定格着（暂停没解除），
+         * 所以这段时间不会跟 mplayer 抢显存。真正的 seek 挪到退场时执行，
+         * 顺序也就能保持"先 resume 再 seek"那个确定状态。
+         */
+        s_vbar_hold       = true;
+        s_vbar_pend_ratio = s_vbar_drag_ratio;
+        s_vbar_hide_at    = lv_tick_get() + VBAR_LINGER_MS;
+        s_vbar_next_draw  = lv_tick_get() + VBAR_REDRAW_MS;
+
+        vbar_draw();
+    }
+
+    /* 抬手之后把坐标作废，免得下一根手指按下来时拿着上一次的位置误判 */
+    s_touch_x = -1;
+    s_touch_y = -1;
+}
+
+/*
+ * 视频在放的时候轮询触摸：
+ *   底带 -> 拖进度；画面 -> 第一下叫出进度条，第二下退出。
+ * 原来"点一下就退"改成两下，是为了给进度条留个入口 —— 不然一碰就退，
+ * 根本没机会拖。
+ */
 static void touch_poll_video(void)
 {
     struct input_event ev;
@@ -896,13 +2313,40 @@ static void touch_poll_video(void)
 
     while (read(s_touch_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
     {
-        if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 1)
+        if (ev.type == EV_ABS)
         {
-            printf("[media] 点屏退出视频\n");
-            player_stop();
-            touch_end();
-            break;
+            if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X)
+                s_touch_x = touch_map_x(ev.value);
+            else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y)
+                s_touch_y = touch_map_y(ev.value);
+            else if (ev.code == ABS_MT_TRACKING_ID)
+            {
+                if (ev.value >= 0)
+                    vbar_touch_down();
+                else
+                    vbar_touch_up();
+            }
+
+            /* 坐标到了就把刚才那次按下补判定一下 */
+            vbar_touch_decide();
         }
+        else if (ev.type == EV_KEY && ev.code == BTN_TOUCH)
+        {
+            if (ev.value == 1)
+                vbar_touch_down();
+            else if (ev.value == 0)
+                vbar_touch_up();
+        }
+    }
+
+    if (s_vbar_exit)
+    {
+        s_vbar_exit = false;
+
+        printf("[media] 点屏退出视频\n");
+
+        player_stop();
+        touch_end();
     }
 }
 
@@ -1007,8 +2451,132 @@ static void image_close(void)
         g_img_obj = NULL;
     }
 
+    bmp_free();
+
     if (g_img_scrim != NULL)
         lv_obj_add_flag(g_img_scrim, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void bmp_free(void)
+{
+    if (g_bmp_buf != NULL)
+    {
+        free(g_bmp_buf);
+        g_bmp_buf = NULL;
+    }
+
+    g_bmp_dsc.data = NULL;
+    g_bmp_dsc.data_size = 0;
+}
+
+/*
+ * 把 bmp 整幅读进内存，转成 LVGL 的 32 位真彩（内存里是 B,G,R,A 字节序）。
+ * 只接受 24 / 32 位、不压缩的 bmp —— 也就是画图工具导出的标准格式。
+ * 返回 false 时 g_bmp_buf 一定是空的，调用方可以安全地走错误提示。
+ */
+static bool bmp_load(const char *path, int *out_w, int *out_h)
+{
+    FILE    *fp;
+    uint8_t  hdr[54];
+    uint32_t off;
+    int32_t  w;
+    int32_t  h;
+    uint16_t bpp;
+    uint32_t comp;
+    int      top_down;
+    int      step;
+    int      row_size;
+    int      x;
+    int      y;
+    uint8_t *row;
+    uint32_t *dst;
+
+    bmp_free();
+
+    fp = fopen(path, "rb");
+    if (fp == NULL)
+        return false;
+
+    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) || hdr[0] != 'B' || hdr[1] != 'M')
+    {
+        fclose(fp);
+        return false;
+    }
+
+    memcpy(&off,  hdr + 10, 4);
+    memcpy(&w,    hdr + 18, 4);
+    memcpy(&h,    hdr + 22, 4);
+    memcpy(&bpp,  hdr + 28, 2);
+    memcpy(&comp, hdr + 30, 4);
+
+    /* 高度为负表示自上而下存储 */
+    top_down = (h < 0);
+    if (h < 0)
+        h = -h;
+
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || comp != 0 || (bpp != 24 && bpp != 32))
+    {
+        fclose(fp);
+        return false;
+    }
+
+    step     = bpp / 8;
+    row_size = ((bpp * w + 31) / 32) * 4;    /* 每行按 4 字节对齐 */
+
+    g_bmp_buf = (uint8_t *)malloc((size_t)w * h * 4);
+    row       = (uint8_t *)malloc((size_t)row_size);
+
+    if (g_bmp_buf == NULL || row == NULL)
+    {
+        free(row);
+        bmp_free();
+        fclose(fp);
+        return false;
+    }
+
+    if (fseek(fp, (long)off, SEEK_SET) != 0)
+    {
+        free(row);
+        bmp_free();
+        fclose(fp);
+        return false;
+    }
+
+    for (y = 0; y < h; y++)
+    {
+        int src_row = top_down ? y : (h - 1 - y);   /* bmp 默认自下而上 */
+
+        dst = (uint32_t *)g_bmp_buf + (size_t)src_row * w;
+
+        if (fread(row, 1, (size_t)row_size, fp) != (size_t)row_size)
+            break;
+
+        for (x = 0; x < w; x++)
+        {
+            uint8_t b = row[x * step];
+            uint8_t g = row[x * step + 1];
+            uint8_t r = row[x * step + 2];
+            uint8_t a = (step == 4) ? row[x * step + 3] : 0xFF;
+
+            /* lv_color32_t 在内存里就是 B,G,R,A 四个字节 */
+            dst[x] = ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+        }
+    }
+
+    free(row);
+    fclose(fp);
+
+    g_bmp_dsc.header.always_zero = 0;
+    g_bmp_dsc.header.cf          = LV_IMG_CF_TRUE_COLOR;
+    g_bmp_dsc.header.w           = (uint16_t)w;
+    g_bmp_dsc.header.h           = (uint16_t)h;
+    g_bmp_dsc.data_size          = (uint32_t)w * (uint32_t)h * 4U;
+    g_bmp_dsc.data               = g_bmp_buf;
+
+    *out_w = w;
+    *out_h = h;
+
+    return true;
 }
 
 /*
@@ -1063,6 +2631,59 @@ static void image_show(int pos)
         return;
     }
 #endif
+
+    /*
+     * bmp 单独处理：自己读进内存给整图数据。
+     * 走 lv_bmp 解码器的话是逐行的，一设 zoom 就全透明（见 bmp_load 上方注释）。
+     */
+    if (strstr(path, ".bmp") != NULL || strstr(path, ".BMP") != NULL)
+    {
+        int       bmp_w = 0;
+        int       bmp_h = 0;
+        int       avail_w = 864;      /* 1024 - 左右各 80 */
+        int       avail_h = 440;      /* 600 - 上下各 80 */
+        uint16_t  zoom = LV_IMG_ZOOM_NONE;
+        lv_obj_t *img;
+
+        if (!bmp_load(path, &bmp_w, &bmp_h))
+        {
+            lv_obj_t *tip = cn_label(g_img_scrim,
+                                     "这张图解不了\n"
+                                     "bmp 只支持 24 / 32 位未压缩格式", lv_color_hex(0xE0A08A));
+            lv_obj_set_style_text_align(tip, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_align(tip, LV_ALIGN_CENTER, 0, 0);
+            g_img_obj = tip;
+
+            lv_obj_add_flag(g_img_scrim, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_clear_flag(g_img_scrim, LV_OBJ_FLAG_HIDDEN);
+            printf("[media] 解码失败: %s\n", path);
+            return;
+        }
+
+        img = lv_img_create(g_img_scrim);
+
+        lv_img_set_size_mode(img, LV_IMG_SIZE_MODE_REAL);
+        lv_img_set_src(img, &g_bmp_dsc);
+
+        if (bmp_w > avail_w)
+            zoom = (uint16_t)((avail_w * LV_IMG_ZOOM_NONE) / bmp_w);
+
+        if ((bmp_h * (int)zoom) / LV_IMG_ZOOM_NONE > avail_h)
+            zoom = (uint16_t)((avail_h * LV_IMG_ZOOM_NONE) / bmp_h);
+
+        if (zoom < 8)
+            zoom = 8;
+
+        lv_img_set_zoom(img, zoom);
+        lv_obj_align(img, LV_ALIGN_CENTER, 0, 8);
+
+        g_img_obj = img;
+        printf("[media] bmp %dx%d zoom=%u\n", bmp_w, bmp_h, (unsigned)zoom);
+
+        lv_obj_add_flag(g_img_scrim, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(g_img_scrim, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
 
     {
         lv_img_header_t hdr;
@@ -1200,11 +2821,17 @@ static void list_rebuild(void)
 
     if (s_count == 0)
     {
-        lv_obj_t *l = cn_label(g_list,
-                               "没扫到文件\n"
-                               "把 mp3 / mp4 / png / bmp 放到\n"
-                               "/mnt/udisk 或 /root 下，再点「重新扫描」",
-                               COLOR_TEXT_DIM);
+        lv_obj_t *l;
+        char      empty[160];
+
+        snprintf(empty, sizeof(empty),
+                 "还没扫到文件\n"
+                 "把 mp3 / mp4 / png / bmp 丢进\n"
+                 "%s\n"
+                 "再点「重新扫描」",
+                 media_fixed_dir());
+
+        l = cn_label(g_list, empty, COLOR_TEXT_DIM);
 
         lv_obj_set_width(l, lv_pct(100));
         lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
@@ -1295,14 +2922,187 @@ static void ctrl_cb(lv_event_t *e)
     }
 }
 
+/* ==================== 播放进度条（音乐） ==================== */
+/*
+ * 位置数据直接吃 pos_get，跟高亮歌词是同一份 —— 所以进度条走到哪儿，
+ * 歌词就高亮到哪儿；拖动跳转后本地位置立刻更新，两边一起跳。
+ * 比例没变就不动控件，免得每 200ms 白刷一遍屏幕。
+ */
+
+static void bar_show(double ratio)
+{
+    int    w;
+    int    fw;
+    double d;
+
+    if (g_bar_track == NULL || g_bar_fill == NULL || g_bar_knob == NULL)
+        return;
+
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+
+    d = ratio - s_bar_last;
+
+    if (d < 0.0005 && d > -0.0005)
+        return;
+
+    s_bar_last = ratio;
+
+    w  = lv_obj_get_width(g_bar_track);
+    fw = (int)((double)w * ratio);
+
+    if (fw < 0) fw = 0;
+    if (fw > w) fw = w;
+
+    lv_obj_set_width(g_bar_fill, fw);
+    lv_obj_set_pos(g_bar_knob, fw - BAR_KNOB_D / 2, BAR_KNOB_Y);
+}
+
+/* 拖动时把时长标签改成"跳到 mm:ss"，抬手后 ui_sync 会自己改回来 */
+static void bar_drag_label(double r)
+{
+    char   t[16];
+    char   buf[64];
+    double pos, dur;
+
+    if (g_elapsed == NULL)
+        return;
+
+    pos_get(&pos, &dur);
+
+    if (dur <= 0.0)
+        return;
+
+    fmt_time(r * dur, t, sizeof(t));
+    snprintf(buf, sizeof(buf), "拖动中 → %s", t);
+    label_set_if(g_elapsed, buf);
+}
+
+/*
+ * 在封面/歌词区横向拖动 = 拖进度。
+ * 按下先记起点和当前位置，往右拖往后跳、往左拖往前跳，拖满整个封面区
+ * 大约走完整首歌；抬手才真正发 seek，拖动过程只动界面。
+ *
+ * 这里用的是"相对位移"而不是"按在哪就跳哪"，免得只是想滑一下歌词
+ * 结果一按下去歌就跳走了。
+ */
+static void lyr_cb(lv_event_t *e)
+{
+    lv_event_code_t code  = lv_event_get_code(e);
+    lv_indev_t     *indev = lv_indev_get_act();
+    lv_obj_t       *obj   = lv_event_get_current_target(e);
+    lv_point_t      p;
+    lv_area_t       a;
+    double          pos, dur, r;
+
+    if (obj == NULL || indev == NULL || s_pid <= 0)
+        return;
+
+    lv_indev_get_point(indev, &p);
+    lv_obj_get_coords(obj, &a);
+
+    if (a.x2 <= a.x1)
+        return;
+
+    if (code == LV_EVENT_PRESSED)
+    {
+        pos_get(&pos, &dur);
+
+        s_lyr_press_x = p.x;
+        s_lyr_press_r = (dur > 0.0) ? pos / dur : 0.0;
+
+        s_bar_drag  = true;
+        s_bar_ratio = s_lyr_press_r;
+
+        bar_show(s_bar_ratio);
+    }
+    else if (code == LV_EVENT_PRESSING)
+    {
+        if (!s_bar_drag)
+            return;
+
+        r = s_lyr_press_r + (double)(p.x - s_lyr_press_x) /
+                            (double)(a.x2 - a.x1);
+
+        if (r < 0.0) r = 0.0;
+        if (r > 1.0) r = 1.0;
+
+        s_bar_ratio = r;
+
+        bar_show(r);
+        bar_drag_label(r);
+    }
+    else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
+    {
+        if (!s_bar_drag)
+            return;
+
+        s_bar_drag = false;
+
+        if (code == LV_EVENT_RELEASED && player_seek_ratio(s_bar_ratio))
+            printf("[media] 歌词拖动跳转\n");
+
+        s_bar_last = -1.0;      /* 强制重画一次，跳到新位置 */
+        bar_show(s_bar_ratio);
+    }
+}
+
+/* 按下/拖动只动界面，抬手才真的发 seek —— 不然拖动过程中会疯狂跳 */
+static void bar_cb(lv_event_t *e)
+{
+    lv_event_code_t code  = lv_event_get_code(e);
+    lv_indev_t     *indev = lv_indev_get_act();
+    lv_point_t      p;
+    lv_area_t       a;
+    double          r;
+
+    if (indev == NULL || g_bar_track == NULL)
+        return;
+
+    lv_indev_get_point(indev, &p);
+    lv_obj_get_coords(g_bar_track, &a);
+
+    if (a.x2 <= a.x1)
+        return;
+
+    r = (double)(p.x - a.x1) / (double)(a.x2 - a.x1);
+
+    if (r < 0.0) r = 0.0;
+    if (r > 1.0) r = 1.0;
+
+    if (code == LV_EVENT_PRESSED || code == LV_EVENT_PRESSING)
+    {
+        s_bar_drag  = true;
+        s_bar_ratio = r;
+
+        bar_show(r);
+    }
+    else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
+    {
+        if (!s_bar_drag)
+            return;
+
+        s_bar_drag = false;
+
+        player_seek_ratio(r);
+
+        s_bar_last = -1.0;      /* 强制重画一次，跳到新位置 */
+        bar_show(r);
+    }
+}
+
 /* ==================== 状态同步 ==================== */
 
 static void ui_sync(void)
 {
-    char buf[160];
+    char   buf[160];
+    double pos = 0.0;
+    double dur = 0.0;
 
     if (g_status == NULL)
         return;
+
+    pos_get(&pos, &dur);
 
     /* 右上角状态 */
     if (scan_busy())
@@ -1345,16 +3145,20 @@ static void ui_sync(void)
     label_set_if(g_play_icon,
                  (s_pid > 0 && !s_paused) ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
 
-    /* 已播放时长 */
+    /* 已播放 / 总时长 */
     if (s_pid > 0)
     {
-        time_t now = time(NULL);
-        long   d = (long)(now - s_started);
+        char t1[16];
+        char t2[16];
 
-        if (d < 0)
-            d = 0;
+        fmt_time(pos, t1, sizeof(t1));
 
-        snprintf(buf, sizeof(buf), "已播放 %02ld:%02ld", d / 60, d % 60);
+        if (dur > 0.0)
+            fmt_time(dur, t2, sizeof(t2));
+        else
+            snprintf(t2, sizeof(t2), "--:--");
+
+        snprintf(buf, sizeof(buf), "已播放 %s / %s", t1, t2);
     }
     else
     {
@@ -1362,6 +3166,21 @@ static void ui_sync(void)
     }
 
     label_set_if(g_elapsed, buf);
+
+    /* 手指正压着（进度条或歌词）时，把时长标签换成目标时间 */
+    if (s_bar_drag)
+        bar_drag_label(s_bar_ratio);
+
+    /*
+     * 进度条：拖动中听手指的，其余时间跟播放位置走。
+     * pos 和 dur 就是上面那份，跟高亮歌词同源，所以永远对得上。
+     */
+    if (s_bar_drag)
+        bar_show(s_bar_ratio);
+    else if (s_pid > 0 && dur > 0.0)
+        bar_show(pos / dur);
+    else if (s_pid <= 0)
+        bar_show(0.0);
 
     /* 列表数量 */
     snprintf(buf, sizeof(buf), "共 %d 个", s_count);
@@ -1385,14 +3204,57 @@ static void ui_sync(void)
             if (write(s_in_fd, cmd, strlen(cmd)) >= 0)
                 s_vol_sent = v;
         }
+
+        /* 每 200ms 问一次播放位置：歌词和已播放时间都吃这个应答 */
+        {
+            const char *q = "get_time_pos\n";
+
+            if (write(s_in_fd, q, strlen(q)) < 0)
+            {
+                /* 管道没了说明子进程已经退，下一轮 player_reap 会收掉 */
+            }
+        }
+
+        /*
+         * 总时长：开局前 1 秒问 3 次 get_length，mplayer 回 ANS_LENGTH 就有数了。
+         * 要是它一直装死不回，约 2.4 秒后另起进程用 -identify 探一次底。
+         */
+        if (dur <= 0.0 && s_playing >= 0)
+        {
+            s_len_try++;
+
+            if (s_len_try <= 6 && (s_len_try % 2) == 1)
+            {
+                const char *q = "get_length\n";
+
+                if (write(s_in_fd, q, strlen(q)) < 0)
+                {
+                    /* 同上，子进程没了，交给 player_reap */
+                }
+            }
+            else if (s_len_try == 12 || s_len_try == 36)
+            {
+                dur_probe_async(s_files[s_playing].path);
+            }
+        }
+
+        /* 秒表兜底同步走：暂停时不涨，保证和真实播放进度一致 */
+        if (!s_paused)
+        {
+            pthread_mutex_lock(&s_pos_mtx);
+            s_clk_sec += 0.2;
+            pthread_mutex_unlock(&s_pos_mtx);
+        }
     }
+
+    lyric_tick();
 
     if (g_root_hint != NULL)
     {
         if (s_scan_root[0] != '\0')
             snprintf(buf, sizeof(buf), "扫描目录 %s", s_scan_root);
         else
-            snprintf(buf, sizeof(buf), "扫描目录 --");
+            snprintf(buf, sizeof(buf), "放文件到 %s", media_fixed_dir());
 
         label_set_if(g_root_hint, buf);
     }
@@ -1480,6 +3342,15 @@ static void build_player_card(lv_obj_t *page, int x, int y, int w, int h)
     lv_obj_set_style_border_width(panel, 0, 0);
     lv_obj_set_style_pad_all(panel, 0, 0);
     lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    /*
+     * 这块既是封面也是歌词区，手指横着拖就是拖进度。
+     * 必须掐掉横向滚动链，不然这一拖会把整个页面翻到下一页去。
+     */
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+    lv_obj_add_event_cb(panel, lyr_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(panel, lyr_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(panel, lyr_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(panel, lyr_cb, LV_EVENT_PRESS_LOST, NULL);
 
     g_cover_icon = icon_label(panel, LV_SYMBOL_PLAY, &lv_font_montserrat_42,
                               lv_color_hex(0xB9B2A8));
@@ -1497,25 +3368,97 @@ static void build_player_card(lv_obj_t *page, int x, int y, int w, int h)
     lv_obj_set_style_text_align(g_cover_meta, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(g_cover_meta, LV_ALIGN_CENTER, 0, 46);
 
-    /* 已播放时长 */
+    /*
+     * 歌词三行：上一句（暗）/ 当前句（琥珀）/ 下一句（暗）。
+     * 默认全藏起来，等 player_start 发现同名 .lrc 才切出来。
+     * 放在封面区里，不占别的位置 —— 没歌词时界面和原来一模一样。
+     */
+    g_lyr_prev = cn_label(panel, "", COLOR_TEXT_DIM);
+    lv_obj_set_width(g_lyr_prev, inner_w - 32);
+    lv_label_set_long_mode(g_lyr_prev, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(g_lyr_prev, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(g_lyr_prev, LV_ALIGN_TOP_MID, 0, 48);
+    lv_obj_add_flag(g_lyr_prev, LV_OBJ_FLAG_HIDDEN);
+
+    g_lyr_cur = cn_label(panel, "", COLOR_ACCENT);
+    lv_obj_set_width(g_lyr_cur, inner_w - 32);
+    lv_label_set_long_mode(g_lyr_cur, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(g_lyr_cur, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(g_lyr_cur, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_add_flag(g_lyr_cur, LV_OBJ_FLAG_HIDDEN);
+
+    g_lyr_next = cn_label(panel, "", COLOR_TEXT_DIM);
+    lv_obj_set_width(g_lyr_next, inner_w - 32);
+    lv_label_set_long_mode(g_lyr_next, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(g_lyr_next, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(g_lyr_next, LV_ALIGN_TOP_MID, 0, 136);
+    lv_obj_add_flag(g_lyr_next, LV_OBJ_FLAG_HIDDEN);
+
+    /* 已播放 / 总时长 */
     g_elapsed = cn_label(card, "已播放 --:--", COLOR_TEXT_DIM);
-    lv_obj_align(g_elapsed, LV_ALIGN_TOP_LEFT, 2, 236);
+    lv_obj_align(g_elapsed, LV_ALIGN_TOP_LEFT, 2, 230);
+
+    /*
+     * 进度条：轨道 + 已播放段 + 圆点，最后再盖一块透明热区接拖动。
+     * 热区不画任何东西（OPA_TRANSP），但能接按下/拖动/抬手 —— 就是同学
+     * 说的"透明滑块"：看得见的是上面那层，真正接手指的是这块透明的。
+     */
+    g_bar_track = lv_obj_create(card);
+    lv_obj_set_pos(g_bar_track, 0, BAR_TRACK_Y);
+    lv_obj_set_size(g_bar_track, inner_w, BAR_TRACK_H);
+    lv_obj_set_style_bg_color(g_bar_track, COLOR_LINE, 0);
+    lv_obj_set_style_bg_opa(g_bar_track, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(g_bar_track, BAR_TRACK_H / 2, 0);
+    lv_obj_set_style_border_width(g_bar_track, 0, 0);
+    lv_obj_set_style_pad_all(g_bar_track, 0, 0);
+    lv_obj_clear_flag(g_bar_track, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(g_bar_track, LV_OBJ_FLAG_CLICKABLE);
+
+    g_bar_fill = lv_obj_create(card);
+    lv_obj_set_pos(g_bar_fill, 0, BAR_TRACK_Y);
+    lv_obj_set_size(g_bar_fill, 0, BAR_TRACK_H);
+    lv_obj_set_style_bg_color(g_bar_fill, COLOR_ACCENT, 0);
+    lv_obj_set_style_bg_opa(g_bar_fill, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(g_bar_fill, BAR_TRACK_H / 2, 0);
+    lv_obj_set_style_border_width(g_bar_fill, 0, 0);
+    lv_obj_set_style_pad_all(g_bar_fill, 0, 0);
+    lv_obj_clear_flag(g_bar_fill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(g_bar_fill, LV_OBJ_FLAG_CLICKABLE);
+
+    g_bar_knob = lv_obj_create(card);
+    lv_obj_set_size(g_bar_knob, BAR_KNOB_D, BAR_KNOB_D);
+    lv_obj_set_pos(g_bar_knob, -BAR_KNOB_D / 2, BAR_KNOB_Y);
+    lv_obj_set_style_radius(g_bar_knob, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(g_bar_knob, COLOR_ACCENT, 0);
+    lv_obj_set_style_bg_opa(g_bar_knob, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_bar_knob, 0, 0);
+    lv_obj_set_style_pad_all(g_bar_knob, 0, 0);
+    lv_obj_clear_flag(g_bar_knob, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(g_bar_knob, LV_OBJ_FLAG_CLICKABLE);
+
+    g_bar_hit = lv_obj_create(card);
+    lv_obj_set_pos(g_bar_hit, 0, BAR_HIT_Y);
+    lv_obj_set_size(g_bar_hit, inner_w, BAR_HIT_H);
+    lv_obj_set_style_bg_opa(g_bar_hit, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(g_bar_hit, 0, 0);
+    lv_obj_set_style_pad_all(g_bar_hit, 0, 0);
+    lv_obj_clear_flag(g_bar_hit, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(g_bar_hit, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
+    lv_obj_add_flag(g_bar_hit, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(g_bar_hit, bar_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(g_bar_hit, bar_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(g_bar_hit, bar_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(g_bar_hit, bar_cb, LV_EVENT_PRESS_LOST, NULL);
 
     /* 控制键：上一首 / 播放暂停 / 下一首 / 停止，四个 96 宽等距铺开 */
     {
         int gap = (inner_w - 4 * 96) / 3;
 
-        ctrl_btn(card, 0,                 272, LV_SYMBOL_PREV, 0, false);
-        ctrl_btn(card, 96 + gap,          272, LV_SYMBOL_PLAY, 1, true);
-        ctrl_btn(card, 2 * (96 + gap),    272, LV_SYMBOL_NEXT, 2, false);
-        ctrl_btn(card, 3 * (96 + gap),    272, LV_SYMBOL_STOP, 3, false);
+        ctrl_btn(card, 0,                 284, LV_SYMBOL_PREV, 0, false);
+        ctrl_btn(card, 96 + gap,          284, LV_SYMBOL_PLAY, 1, true);
+        ctrl_btn(card, 2 * (96 + gap),    284, LV_SYMBOL_NEXT, 2, false);
+        ctrl_btn(card, 3 * (96 + gap),    284, LV_SYMBOL_STOP, 3, false);
     }
-
-    lab = cn_label(card, "视频全屏播放，点一下屏幕就退出；音频走板载声卡",
-                   COLOR_TEXT_DIM);
-    lv_obj_set_width(lab, inner_w);
-    lv_label_set_long_mode(lab, LV_LABEL_LONG_DOT);
-    lv_obj_align(lab, LV_ALIGN_TOP_LEFT, 2, 352);
 }
 
 static void build_list_card(lv_obj_t *page, int x, int y, int w, int h)
@@ -1531,7 +3474,13 @@ static void build_list_card(lv_obj_t *page, int x, int y, int w, int h)
     g_count = cn_label(card, "共 0 个", COLOR_TEXT_DIM);
     lv_obj_align(g_count, LV_ALIGN_TOP_RIGHT, 0, 0);
 
-    g_root_hint = cn_label(card, "扫描目录 --", COLOR_TEXT_DIM);
+    {
+        char hint[160];
+
+        snprintf(hint, sizeof(hint), "放文件到 %s", media_fixed_dir());
+        g_root_hint = cn_label(card, hint, COLOR_TEXT_DIM);
+    }
+
     lv_obj_set_width(g_root_hint, inner_w);
     lv_label_set_long_mode(g_root_hint, LV_LABEL_LONG_DOT);
     lv_obj_align(g_root_hint, LV_ALIGN_TOP_LEFT, 0, 26);
@@ -1606,9 +3555,40 @@ void media_pump(void)
     }
 
     if (s_video_live)
+    {
         touch_poll_video();
+
+        /*
+         * 进度条只在画面暂停时才留在屏幕上（点一下就暂停），所以不用每轮硬补画。
+         * 拖动时跟着手指走；其余时间按 20Hz 补画一次 —— 万一 mplayer 因为 seek
+         * 又重绘了一帧，最多 50ms 就被我们压回去。这就是"打架"的解法：不是跟它
+         * 抢帧率，而是先让它停下来，再按需补画。
+         */
+        if (s_vbar_on)
+        {
+            if (s_vbar_drag)
+            {
+                vbar_draw();
+            }
+            else if ((int32_t)(lv_tick_get() - s_vbar_next_draw) >= 0)
+            {
+                vbar_draw();
+                s_vbar_next_draw = lv_tick_get() + VBAR_REDRAW_MS;
+            }
+
+            /*
+             * 到点了就收起来。两个时刻会落到这儿：
+             *   拖完抬手的 linger（900ms，让人看清拖到哪儿，收条时才真跳）
+             *   一直没人碰的 idle（3 秒）
+             */
+            if (!s_vbar_drag && (int32_t)(lv_tick_get() - s_vbar_hide_at) >= 0)
+                vbar_hide();
+        }
+    }
     else
+    {
         touch_end();
+    }
 
     if (s_repaint)
     {

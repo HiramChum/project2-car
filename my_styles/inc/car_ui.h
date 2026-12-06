@@ -9,7 +9,7 @@ typedef enum
     CAR_PAGE_HOME = 0,      /* 主页（天气 + 车辆信息） */
     CAR_PAGE_CHAT,          /* 聊天室   */
     CAR_PAGE_CONTACTS,      /* 联系人（我的资料 + 在线/好友名单） */
-    CAR_PAGE_GAME,          /* 联网游戏（井字棋，TCP） */
+    CAR_PAGE_GAME,          /* 联网游戏（井字棋 TCP / 弹球 UDP） */
     CAR_PAGE_AI,            /* AI 聊天  */
     CAR_PAGE_MEDIA,         /* 影音（mplayer 音视频 + 看图） */
     CAR_PAGE_COUNT

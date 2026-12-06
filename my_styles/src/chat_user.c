@@ -19,8 +19,16 @@
 #define PROFILE_FILE  "chat_profile.txt"
 #define FRIENDS_FILE  "chat_friends.txt"
 
+/*
+ * 板子的默认昵称。
+ * 文件里没有 nick 记录时（首次启动 / 文件被清掉）就用这个值，
+ * 想给板子换个固定身份，改这一行重编即可；
+ * 界面上改昵称仍然会写回 chat_profile.txt，下次启动以文件为准。
+ */
+#define BOARD_NICK    "me"
+
 static chat_profile_t s_me = {
-    "驾驶员",
+    BOARD_NICK,
     "摸鱼中",
     0x3A7BD5
 };

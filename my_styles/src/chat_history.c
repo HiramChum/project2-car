@@ -295,9 +295,39 @@ int chat_history_load(void)
     return 0;
 }
 
+/*
+ * 这条记录是不是当前会话的。
+ *
+ * 每个联系人、每个群都各自一个聊天窗口，切换窗口时 chat_page 会清空列表
+ * 再调本函数重放。如果这里不过滤，一换窗口就把别处聊过的东西全糊上来，
+ * 看起来像"串台"。
+ */
+static bool replay_match(const hist_msg_t *m)
+{
+    const char *cur_room = chat_page_get_room();
+    const char *cur_peer = chat_page_get_target();
+
+    switch (m->kind) {
+    case CHAT_KIND_ROOM:
+        return (cur_room != NULL && strcmp(cur_room, m->target) == 0);
+
+    case CHAT_KIND_PRIVATE:
+        return (cur_peer != NULL && strcmp(cur_peer, m->target) == 0);
+
+    case CHAT_KIND_LOBBY:
+    default:
+        /*
+         * 大厅聊天已取消：这类没有接收者的老记录不再重放。
+         * 文件里仍然保留（不删用户数据），只是不再显示出来。
+         */
+        return false;
+    }
+}
+
 void chat_history_replay(void)
 {
     int i;
+    int drawn = 0;
 
     if (s_count <= 0)
         return;
@@ -315,6 +345,11 @@ void chat_history_replay(void)
         if (m == NULL)
             continue;
 
+        if (!replay_match(m))
+            continue;
+
+        drawn++;
+
         /*
          * 走回放入口而不是 chat_page_add_group_msg：
          * 后者要靠 chat_client_my_nick() 判断归属，而此刻还没连上服务器，
@@ -331,7 +366,7 @@ void chat_history_replay(void)
      */
     chat_page_scroll_to_bottom();
 
-    printf("[history] 回放 %d 条\n", s_count);
+    printf("[history] 回放 %d/%d 条\n", drawn, s_count);
 }
 
 void chat_history_record(chat_kind_t kind, const char *target,

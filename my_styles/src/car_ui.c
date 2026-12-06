@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <netdb.h>
+#include <net/if.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -24,6 +25,7 @@
 #include "contacts_page.h"
 #include "game_page.h"
 #include "media_page.h"
+#include "mpu6050.h"
 
 /* 中文字体（只有 14px 这一个） */
 LV_FONT_DECLARE(SourceHanSansCN_Light_14);
@@ -51,7 +53,7 @@ static lv_font_t s_font_cn;
 #define TAB_BAR_H   72
 
 /* ===== 全局对象 ===== */
-static lv_obj_t *g_page[CAR_PAGE_COUNT];      /* 每个页面对应的容器（主页/聊天/联系人/游戏/AI/影音） */
+static lv_obj_t *g_page[CAR_PAGE_COUNT];      /* 每个页面对应的容器（主页/聊天/联系人/游戏/AI/影音/弹球） */
 static lv_obj_t *g_content;                   /* 承载所有页面的横向滚动容器 */
 static lv_obj_t *g_tab_label[CAR_PAGE_COUNT]; /* 底部标签文字 */
 static lv_obj_t *g_tab_high[CAR_PAGE_COUNT];  /* 底部选中高亮条 */
@@ -1142,6 +1144,10 @@ static bool g_tool_visible;
 
 static void toolbox_show(bool show);
 
+/* WiFi 那行单独建，定义在下面的 WiFi 小节里（状态机也在那儿） */
+static void tool_wifi_row_build(lv_obj_t *parent, int y);
+static void wifi_tool_sync(void);
+
 /* 开关被点：把状态写回对应的业务模块 */
 static void tool_switch_cb(lv_event_t *e)
 {
@@ -1259,6 +1265,9 @@ static void toolbox_build(lv_obj_t *scr, int scr_w, int scr_h)
 
     for (int i = 0; i < TOOL_COUNT; i++)
         tool_row_build(g_tool_panel, i, TOOL_ROW_TOP + i * TOOL_ROW_H);
+
+    /* WiFi 排在表里那些开关后面 */
+    tool_wifi_row_build(g_tool_panel, TOOL_ROW_TOP + TOOL_COUNT * TOOL_ROW_H);
 }
 
 static void tool_panel_anim_cb(void *var, int32_t v)
@@ -1295,6 +1304,9 @@ static void toolbox_show(bool show)
                 lv_obj_clear_state(g_tool_sw[i], LV_STATE_CHECKED);
         }
 
+        /* WiFi 不走 g_tools 表，单独按网卡真实状态同步一次 */
+        wifi_tool_sync();
+
         lv_obj_clear_flag(g_tool_scrim, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(g_tool_scrim);
     }
@@ -1325,9 +1337,7 @@ void car_ui_toolbox_toggle(void)
 /* ==================== 通知栏（从顶部下拉） ==================== */
 
 #define NOTIF_H       430   /* 面板高度：比原来多两行（亮度条 + 通知条目下移） */
-#define NOTIF_SW_W    220   /* 快捷开关方块宽 */
-#define NOTIF_SW_H    80    /* 快捷开关方块高 */
-#define NOTIF_SW_GAP  32    /* 快捷开关间距 */
+#define NOTIF_SW_H    80    /* 音量条那一行的高度 */
 
 /* ===== ADC 旋钮音量 ===== */
 
@@ -1529,11 +1539,13 @@ typedef enum
     WIFI_ST_ON,        /* 已连上 AP */
 } wifi_link_t;
 
-static lv_obj_t *g_wifi_icon;        /* 方块里的 WiFi 图标 */
-static lv_obj_t *g_wifi_text;        /* 方块里的状态文字 */
+static lv_obj_t *g_wifi_sw;          /* 工具箱里 WiFi 那一行的开关 */
+static lv_obj_t *g_wifi_text;        /* 工具箱里 WiFi 那一行的状态文字 */
+static bool      g_wifi_ui_lock;     /* 程序改开关位置时不回调，避免自己触发自己 */
 static int g_wifi_op;                /* 0 空闲 / 1 正在连 / -1 正在断，跨线程读写 */
 static int g_wifi_req;               /* 待执行的请求，0 表示没有 */
 static int g_wifi_shown = -1;        /* 已经画出去的状态，-1 = 还没画过 */
+static int g_pwrsave_done;           /* 省电模式这刀已经补过，别每秒重复 fork */
 static bool g_wifi_missing_warned;   /* 找不到脚本只提示一次，不刷屏 */
 
 static pthread_t       s_wifi_tid;
@@ -1581,6 +1593,31 @@ static const char *wifi_sh_path(void)
     return NULL;
 }
 
+/* wlan0 上有没有拿到 IPv4：有些驱动关联成功之后 operstate 还是 dormant，
+ * 只看 operstate 会把"其实连上了"误判成"未连接"，所以用地址再兜一层 */
+static bool wifi_has_ipv4(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    bool ok = false;
+
+    if (fd < 0)
+        return false;
+
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", WIFI_IFACE);
+
+    if (ioctl(fd, SIOCGIFADDR, &ifr) == 0)
+    {
+        struct sockaddr_in *sin = (struct sockaddr_in *)(void *)&ifr.ifr_addr;
+
+        ok = (sin->sin_addr.s_addr != 0);
+    }
+
+    close(fd);
+    return ok;
+}
+
 /* 读一次链路状态，失败一律当"关着"处理，绝不因为读不到就崩 */
 static wifi_link_t wifi_link_read(void)
 {
@@ -1588,17 +1625,22 @@ static wifi_link_t wifi_link_read(void)
 
     FILE *f = fopen(WIFI_OPERSTATE, "r");
     if (f == NULL)
-        return WIFI_ST_OFF;
+        return wifi_has_ipv4() ? WIFI_ST_ON : WIFI_ST_OFF;
 
     if (fgets(buf, sizeof(buf), f) == NULL)
     {
         fclose(f);
-        return WIFI_ST_OFF;
+        return wifi_has_ipv4() ? WIFI_ST_ON : WIFI_ST_OFF;
     }
     fclose(f);
 
     if (strncmp(buf, "up", 2) == 0)
         return WIFI_ST_ON;
+
+    /* dormant / unknown：关联了但还没拿到地址，或者驱动报的状态不准 */
+    if (wifi_has_ipv4())
+        return WIFI_ST_ON;
+
     if (strncmp(buf, "dormant", 7) == 0)
         return WIFI_ST_NO_LINK;
 
@@ -1606,16 +1648,18 @@ static wifi_link_t wifi_link_read(void)
 }
 
 /*
- * 把状态画到方块上。三种样子：
- *   图标亮 + "WiFi 已连接"   连上了
- *   图标亮 + "WiFi 未连接"   网卡开着但没关联
- *   图标灰 + "WiFi 已关闭"   关着
+ * 把状态画到工具箱那一行。开关位置和说明文字都由真实链路决定：
+ *   开 + "WiFi 已连接"   连上了
+ *   开 + "WiFi 未连接"   网卡开着但没关联
+ *   关 + "WiFi 已关闭"   关着
  * 执行脚本期间另外显示"连接中/断开中"，这时不去读 sysfs，
- * 否则刚点完"开"就被真实状态（还没连上）打回"关"，开关会来回跳。
+ * 否则刚拨完"开"就被真实状态（还没连上）打回"关"，开关会来回跳。
  */
+static bool wifi_no_power_save(bool wait_result);
+
 static void wifi_ui_apply(void)
 {
-    if (g_wifi_icon == NULL || g_wifi_text == NULL)
+    if (g_wifi_sw == NULL || g_wifi_text == NULL)
         return;
 
     wifi_link_t st = WIFI_ST_OFF;
@@ -1634,39 +1678,60 @@ static void wifi_ui_apply(void)
     {
         st = wifi_link_read();
         key = 3 + (int)st;
+
+        /* 网卡真的连上之后再补一刀。程序刚启动时驱动可能还没把 wlan0
+         * 拉起来，那一刻 iw 会报 No such device，只能等这里补上。 */
+        if (st == WIFI_ST_ON && g_pwrsave_done == 0)
+        {
+            g_pwrsave_done = 1;
+            wifi_no_power_save(false);
+        }
     }
 
-    /* 状态没变就不动 label：set_text 会触发重绘，每秒白刷一次没必要 */
+    /* 状态没变就不动控件：改文字和开关都会触发重绘，每秒白刷一次没必要 */
     if (key == g_wifi_shown)
         return;
     g_wifi_shown = key;
 
+    bool on;
+    const char *txt;
+
     if (key == 1)
     {
-        lv_obj_set_style_text_color(g_wifi_icon, COLOR_ACCENT, 0);
-        lv_obj_set_style_text_color(g_wifi_text, COLOR_TEXT, 0);
-        lv_label_set_text(g_wifi_text, "WiFi 连接中");
-        return;
+        on = true;
+        txt = "WiFi 连接中";
     }
-    if (key == 2)
+    else if (key == 2)
     {
-        lv_obj_set_style_text_color(g_wifi_icon, COLOR_ACCENT, 0);
-        lv_obj_set_style_text_color(g_wifi_text, COLOR_TEXT, 0);
-        lv_label_set_text(g_wifi_text, "WiFi 断开中");
-        return;
+        on = false;
+        txt = "WiFi 断开中";
+    }
+    else if (st == WIFI_ST_ON)
+    {
+        on = true;
+        txt = "WiFi 已连接";
+    }
+    else if (st == WIFI_ST_NO_LINK)
+    {
+        on = true;
+        txt = "WiFi 未连接";
+    }
+    else
+    {
+        on = false;
+        txt = "WiFi 已关闭";
     }
 
-    lv_obj_set_style_text_color(g_wifi_icon,
-                                (st == WIFI_ST_OFF) ? COLOR_TEXT_DIM : COLOR_ACCENT, 0);
-    lv_obj_set_style_text_color(g_wifi_text,
-                                (st == WIFI_ST_OFF) ? COLOR_TEXT_DIM : COLOR_TEXT, 0);
-
-    if (st == WIFI_ST_ON)
-        lv_label_set_text(g_wifi_text, "WiFi 已连接");
-    else if (st == WIFI_ST_NO_LINK)
-        lv_label_set_text(g_wifi_text, "WiFi 未连接");
+    /* 加锁：改开关位置会发 VALUE_CHANGED，不加锁就被当成用户又点了一次 */
+    g_wifi_ui_lock = true;
+    if (on)
+        lv_obj_add_state(g_wifi_sw, LV_STATE_CHECKED);
     else
-        lv_label_set_text(g_wifi_text, "WiFi 已关闭");
+        lv_obj_clear_state(g_wifi_sw, LV_STATE_CHECKED);
+    g_wifi_ui_lock = false;
+
+    lv_obj_set_style_text_color(g_wifi_text, on ? COLOR_TEXT : COLOR_TEXT_DIM, 0);
+    lv_label_set_text(g_wifi_text, txt);
 }
 
 /* 在后台线程里跑脚本：fork 出去，父进程 waitpid，输出直接留在终端里方便排查 */
@@ -1698,9 +1763,112 @@ static void wifi_run_script(const char *path, const char *arg)
         printf("[wifi] wifi.sh %s 结束，退出码 %d\n", arg, WEXITSTATUS(status));
 }
 
+/* 关掉 wlan0 的省电模式。板厂 supplicant 是开机自启的，那种情况下
+ * wifi.sh 根本不会跑，省电模式只能由程序自己补这一刀。
+ * wait_result 决定父进程要不要等子进程：
+ *   后台线程传 true     —— 等结果并把成败打到终端，上板时一眼能看出
+ *                          这刀落没落；
+ *   LVGL 主线程传 false —— 立刻返回，一帧都不卡。 */
+static bool wifi_no_power_save(bool wait_result)
+{
+    /* 先按绝对路径找一遍：execlp 靠 PATH 搜索，而程序运行时的 PATH
+     * 未必含 /usr/sbin（从桌面或 systemd 拉起时常见），那样会静默失败。
+     * 另外 execlp 要读 PATH、可能走 malloc，在 fork 出来的子进程里调
+     * 并不安全；execv/execl 才是 async-signal-safe（异步信号安全）的。 */
+    static const char *const iw_bins[] = {
+        "/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw", NULL
+    };
+    static const char *const iwcfg_bins[] = {
+        "/sbin/iwconfig", "/usr/sbin/iwconfig", "/usr/bin/iwconfig", NULL
+    };
+    const char *use_iw  = NULL;
+    const char *use_cfg = NULL;
+    size_t k;
+    pid_t pid;
+
+    for (k = 0; iw_bins[k] != NULL; k++)
+    {
+        if (access(iw_bins[k], X_OK) == 0)
+        {
+            use_iw = iw_bins[k];
+            break;
+        }
+    }
+
+    for (k = 0; iwcfg_bins[k] != NULL; k++)
+    {
+        if (access(iwcfg_bins[k], X_OK) == 0)
+        {
+            use_cfg = iwcfg_bins[k];
+            break;
+        }
+    }
+
+    if (use_iw == NULL && use_cfg == NULL)
+    {
+        printf("[wifi] 没找到 iw / iwconfig，跳过省电模式设置\n");
+        return false;
+    }
+
+    printf("[wifi] 关闭省电模式，使用 %s\n",
+           (use_iw != NULL) ? use_iw : use_cfg);
+
+    pid = fork();
+    if (pid < 0)
+    {
+        printf("[wifi] fork 失败: %s\n", strerror(errno));
+        return false;
+    }
+
+    if (pid != 0)
+    {
+        int status = 0;
+
+        /* 只有后台线程才等；主线程要是也等，界面就卡住了。
+         * 不等结果就判断不了成败，按"已派发"当成功，避免反复补刀 */
+        if (!wait_result)
+            return true;
+
+        while (waitpid(pid, &status, 0) < 0)
+        {
+            if (errno != EINTR)
+                break;
+        }
+
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        {
+            printf("[wifi] 省电模式已关闭（Power save: off）\n");
+            return true;
+        }
+
+        printf("[wifi] 省电模式设置失败（退出码 %d），驱动可能不支持，"
+               "不影响联网\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return false;
+    }
+
+    if (use_iw != NULL)
+        execl(use_iw, use_iw, "dev", WIFI_IFACE, "set", "power_save", "off",
+              (char *)NULL);
+
+    if (use_cfg != NULL)
+        execl(use_cfg, use_cfg, WIFI_IFACE, "power", "off",
+              (char *)NULL);
+
+    _exit(127);
+}
+
 static void *wifi_worker(void *arg)
 {
     (void)arg;
+
+    /* 先占坑再 fork：主线程的轮询可能在同一瞬间也看到"WiFi 已连上"，
+     * 不先占住标志就会 fork 两次、打两行重复日志。
+     * 万一这次没成（驱动还没把 wlan0 拉起来），再把标志放回去，
+     * 让"首次连上链路"时补的那一刀仍然生效。 */
+    g_pwrsave_done = 1;
+
+    if (!wifi_no_power_save(true))
+        g_pwrsave_done = 0;
 
     while (1)
     {
@@ -1743,21 +1911,29 @@ static bool wifi_worker_start(void)
     if (pthread_create(&s_wifi_tid, NULL, wifi_worker, NULL) != 0)
     {
         s_wifi_run = 0;
-        printf("[car_ui] WiFi 后台线程创建失败，通知栏开关不可用\n");
+        printf("[car_ui] WiFi 后台线程创建失败，工具箱开关不可用\n");
         return false;
     }
 
     return true;
 }
 
-/* 点一下 WiFi 方块 */
-static void wifi_box_cb(lv_event_t *e)
+/* 拨工具箱里的 WiFi 开关 */
+static void wifi_switch_cb(lv_event_t *e)
 {
     (void)e;
 
-    /* 上一次还没跑完就忽略这次点击：脚本本身不是能打断的东西，
-       连着点只会让请求排队，状态反而更乱 */
-    if (g_wifi_op != 0)
+    /* wifi_ui_apply 同步状态时也会发 VALUE_CHANGED，那不是用户操作 */
+    if (g_wifi_ui_lock)
+        return;
+
+    /* 上一次还没跑完就忽略这次操作：脚本本身不是能打断的东西，
+       连着拨只会让请求排队，状态反而更乱 */
+    pthread_mutex_lock(&s_wifi_mu);
+    int busy = (g_wifi_op != 0);
+    pthread_mutex_unlock(&s_wifi_mu);
+
+    if (busy)
         return;
 
     /* 线程起不来（极少见）就不响应，否则状态会永远卡在"连接中" */
@@ -1773,10 +1949,14 @@ static void wifi_box_cb(lv_event_t *e)
             printf("[car_ui] 找不到 wifi.sh，先把脚本拷到 /userdata/wifi.sh\n");
             printf("[car_ui] 或 export CAR_WIFI_SH=/path/to/wifi.sh 再启动\n");
         }
+        /* 开关已经被用户拨过去了，没脚本就得摆回来，否则看着像开了 */
+        g_wifi_shown = -1;
+        wifi_ui_apply();
         return;
     }
 
-    int op = (wifi_link_read() == WIFI_ST_OFF) ? 1 : -1;
+    /* 以开关当前位置为准：用户往哪边拨，就往哪个方向执行 */
+    int op = lv_obj_has_state(g_wifi_sw, LV_STATE_CHECKED) ? 1 : -1;
 
     pthread_mutex_lock(&s_wifi_mu);
     g_wifi_op = op;
@@ -1784,8 +1964,48 @@ static void wifi_box_cb(lv_event_t *e)
     pthread_cond_signal(&s_wifi_cv);
     pthread_mutex_unlock(&s_wifi_mu);
 
-    /* 立刻切成"连接中/断开中"，让用户看到点中了 */
+    /* 立刻切成"连接中/断开中"，让用户看到拨中了 */
     wifi_ui_apply();
+}
+
+/* 工具箱每次打开时强制按真实状态重画一次 WiFi 那行 */
+static void wifi_tool_sync(void)
+{
+    g_wifi_shown = -1;
+    wifi_ui_apply();
+}
+
+/*
+ * WiFi 这一行不放进 g_tools 表：它不是干净的开/关两个状态，
+ * 还有"连接中/断开中"，而且开关位置来自网卡真实链路，不是本地标志位，
+ * 所以单独建一行，样式和表里那些行保持一致。
+ */
+static void tool_wifi_row_build(lv_obj_t *parent, int y)
+{
+    lv_obj_t *title = ui_cn_label(parent, "WiFi", COLOR_TEXT);
+    lv_obj_set_pos(title, 24, y);
+
+    g_wifi_text = ui_cn_label(parent, "WiFi 已关闭", COLOR_TEXT_DIM);
+    lv_obj_set_pos(g_wifi_text, 24, y + 26);
+
+    g_wifi_sw = lv_switch_create(parent);
+    lv_obj_set_size(g_wifi_sw, 62, 32);
+    lv_obj_align(g_wifi_sw, LV_ALIGN_TOP_RIGHT, -24, y + 2);
+
+    lv_obj_set_style_bg_color(g_wifi_sw, COLOR_LINE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(g_wifi_sw, COLOR_ACCENT, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(g_wifi_sw, COLOR_CARD, LV_PART_KNOB);
+
+    lv_obj_add_event_cb(g_wifi_sw, wifi_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *line = lv_obj_create(parent);
+    lv_obj_set_pos(line, 24, y + TOOL_ROW_H - 18);
+    lv_obj_set_size(line, TOOL_PANEL_W - 48, 1);
+    lv_obj_set_style_bg_color(line, COLOR_LINE, 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(line, 0, 0);
+    lv_obj_set_style_radius(line, 0, 0);
+    lv_obj_clear_flag(line, LV_OBJ_FLAG_SCROLLABLE);
 }
 
 static void wifi_timer_cb(lv_timer_t *t)
@@ -1797,29 +2017,37 @@ static void wifi_timer_cb(lv_timer_t *t)
 /* ==================== 天气（HTTP + cJSON） ==================== */
 
 /*
- * 数据源：中华万年历的公开接口
- *   http://t.weather.itboy.net/api/weather/city/<citykey>
+ * 数据源：天气API（易客云 tianqiapi）免费接口
+ *   http://v0.yiketianqi.com/free/day?appid=..&appsecret=..&unescape=1&cityid=<城市码>
+ *   http://v0.yiketianqi.com/free/week?appid=..&appsecret=..&unescape=1&cityid=<城市码>
  *
- * 为什么挑它：
- *   明文 HTTP、免注册、无 key、无证书 —— 板子时钟不准、根证书不齐都无所谓，
- *   教室里临时换个网段也不影响。演示现场最怕的就是 HTTPS 证书/时间校验翻车。
+ * 为什么用它：
+ *   明文 HTTP + UTF-8 + 纯 JSON，板子时钟不准、根证书不齐都无所谓。
+ *   它家的 https 证书链不完整（schannel 会报 SEC_E_UNTRUSTED_ROOT），
+ *   所以只能用 80 端口的 http，别改成 443。
  *
- * 101280601 = 深圳，换城市只改 WX_PATH 里的 citykey。
+ * unescape=1 必须带：不带的话中文会返回成 \u957f\u6cbb 这种转义，
+ * 带了才是原始 UTF-8，cJSON 直接能取。
  *
- * 返回体是 chunked 编码，字段路径：
- *   cityInfo.city / cityInfo.updateTime
- *   data.wendu / data.shidu / data.quality
- *   data.forecast[0].high|low|type|fx|fl    今天
- *   data.forecast[1].high|low|type|week    明天
+ * free/day 是扁平对象：
+ *   city / update_time / wea（天气文字）/ tem（实况温度，带小数）
+ *   tem_day / tem_night（今天最高最低）
+ *   win + win_speed（风向 风力）/ air（AQI 数值）/ humidity
+ *
+ * free/week 是 {"data":[7 个对象]}：
+ *   [0] 今天，[1] 明天 —— wea / date / tem_day / tem_night
  *
  * 和 WiFi 开关同一套思路：HTTP 请求 + 解析全在后台线程，
  * LVGL 主线程只做"比对版本号 → 把文字画上去"，绝不在事件循环里碰网络。
  */
-#define WX_HOST         "t.weather.itboy.net"
+#define WX_HOST           "v0.yiketianqi.com"
+#define WX_API_APPID      "73842981"
+#define WX_API_SECRET     "wPpwRyZ9"
+#define WX_PATH_TODAY_FMT "/free/day?appid=%s&appsecret=%s&unescape=1&cityid=%s"
+#define WX_PATH_WEEK_FMT  "/free/week?appid=%s&appsecret=%s&unescape=1&cityid=%s"
 /*
- * 中华万年历的城市编码，101280601 = 深圳。
- * 换城市只要改这里，或者启动前 export CAR_WX_CITY_CODE=101010100（北京），
- * 编码在这个接口的 /api/weather/city/ 后面查，不用注册、不用密钥。
+ * 城市编码沿用中国天气网那套，101280601 = 深圳。
+ * 换城市只要改这里，或者启动前 export CAR_WX_CITY_CODE=101010100（北京）。
  */
 #define WX_CITY_CODE_DEFAULT "101280601"
 #define WX_TIMEOUT_MS   8000
@@ -1855,7 +2083,7 @@ typedef struct
 /*
  * 省 / 自治区 / 直辖市 / 特别行政区 → 城市 → 城市码。
  *
- * 城市码就是接口 /api/weather/city/<code> 后面那段数字，
+ * 城市码就是接口 cityid 参数后面那段数字，
  * 换城市只换这个码，HTTP 请求和 JSON 解析一个字都不用改。
  *
  * 表按省分组**连续**排列（同一个省的城市必须挨在一起），
@@ -1865,7 +2093,7 @@ typedef struct
  * 关于准确性：深圳 / 北京 / 上海 / 广州 / 成都 / 杭州 / 南京 / 武汉
  * 等 88 个已实测返回 status=200；其余是按中国天气网编码规则整理的。
  * 万一某个冷门城市的码失效，界面只会提示"刷新失败"并保留上一次数据，
- * 不会崩、不会白屏 —— 这条兜底路径在 wx_parse 里。
+ * 不会崩、不会白屏 —— 这条兜底路径在 wx_parse_today 里。
  */
 typedef struct
 {
@@ -2451,6 +2679,7 @@ static int             s_wx_req;
 /* HTTP 收发缓冲：worker 只有一条线程，放 BSS 即可，别占线程栈 */
 static char s_wx_raw[8192];
 static char s_wx_body[8192];
+static char s_wx_body2[8192];
 
 /*
  * 建一条到 host:port 的 TCP 连接，超时 WX_TIMEOUT_MS。
@@ -2572,18 +2801,13 @@ static int wx_dechunk(const char *in, char *out, size_t cap)
 }
 
 /* 发一次 GET，把响应正文解到 body 里。成功返回正文长度，失败返回 -1。 */
-static int wx_http_get(char *body, size_t cap)
+static int wx_http_get(const char *path, char *body, size_t cap)
 {
-    char req[256];
-    char path[64];
+    char req[384];
     size_t sent = 0, len = 0, req_len;
     struct timeval tv;
     char *hdr_end, *chunked;
     int fd, code;
-    const char *city_code = s_city_code;
-
-    if (city_code == NULL || city_code[0] == '\0')
-        city_code = WX_CITY_CODE_DEFAULT;
 
     fd = wx_connect(WX_HOST, 80);
     if (fd < 0)
@@ -2593,8 +2817,6 @@ static int wx_http_get(char *body, size_t cap)
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    snprintf(path, sizeof(path), "/api/weather/city/%s", city_code);
 
     snprintf(req, sizeof(req),
              "GET %s HTTP/1.1\r\n"
@@ -2715,11 +2937,42 @@ static void wx_temp_field(char *dst, size_t cap, const cJSON *obj, const char *k
     dst[n] = '\0';
 }
 
-/* 解析返回体，填进 wx_data_t。关键字段缺失就判失败，不画半截数据。 */
-static bool wx_parse(const char *json, wx_data_t *d)
+/* air 给的是 AQI 数值（比如 "134"），直接画成"空气质量 134"太生硬，
+   按国标分级转成文字，和车机的显示气质更搭。 */
+static void wx_air_level(char *dst, size_t cap, const cJSON *obj, const char *key)
+{
+    const cJSON *it;
+    int v;
+
+    dst[0] = '\0';
+
+    if (obj == NULL)
+        return;
+
+    it = cJSON_GetObjectItem(obj, key);
+    if (!cJSON_IsString(it) || it->valuestring == NULL)
+        return;
+
+    v = atoi(it->valuestring);
+    if (v <= 50)
+        snprintf(dst, cap, "优");
+    else if (v <= 100)
+        snprintf(dst, cap, "良");
+    else if (v <= 150)
+        snprintf(dst, cap, "轻度污染");
+    else if (v <= 200)
+        snprintf(dst, cap, "中度污染");
+    else if (v <= 300)
+        snprintf(dst, cap, "重度污染");
+    else
+        snprintf(dst, cap, "严重污染");
+}
+
+/* 解析 free/day：整个响应就是一个扁平对象，没有 success/result 外壳 */
+static bool wx_parse_today(const char *json, wx_data_t *d)
 {
     cJSON *root = cJSON_Parse(json);
-    const cJSON *st, *ci, *data, *fc, *f0, *f1, *wendu;
+    const cJSON *err;
     bool ok;
 
     if (root == NULL)
@@ -2728,63 +2981,61 @@ static bool wx_parse(const char *json, wx_data_t *d)
         return false;
     }
 
-    st    = cJSON_GetObjectItem(root, "status");
-    ci    = cJSON_GetObjectItem(root, "cityInfo");
-    data  = cJSON_GetObjectItem(root, "data");
-
     /* 老版 cJSON 的 Get 函数不判 NULL（直接解引用 object->child），
        所以必须先确认父节点是对象，再往下取，否则返回体异常时会空指针崩溃。 */
-    ok = cJSON_IsObject(ci) && cJSON_IsObject(data) &&
-         (!cJSON_IsNumber(st) || (int)st->valuedouble == 200);
-
-    fc    = ok ? cJSON_GetObjectItem(data, "forecast") : NULL;
-    f0    = cJSON_IsArray(fc) ? cJSON_GetArrayItem(fc, 0) : NULL;
-    f1    = cJSON_IsArray(fc) ? cJSON_GetArrayItem(fc, 1) : NULL;
-    wendu = ok ? cJSON_GetObjectItem(data, "wendu") : NULL;
-
-    ok = ok && cJSON_IsArray(fc) && cJSON_IsObject(f0) && cJSON_IsObject(f1);
+    ok = cJSON_IsObject(root) &&
+         cJSON_IsString(cJSON_GetObjectItem(root, "city"));
 
     memset(d, 0, sizeof(*d));
 
     if (!ok)
     {
-        /* status 非 200 基本就是城市码不对（接口遇到错码直接返回 403），
-           这种错误打 JSON 结构提示用户看不懂，打一句人话 */
-        if (cJSON_IsNumber(st) && (int)st->valuedouble != 200)
-            printf("[weather] 这个城市码没有数据（status=%d，当前码 %s）\n",
-                   (int)st->valuedouble, s_city_code);
+        /* 失败时服务端给的是 {"errcode":100,"errmsg":"appsecret错误01"}，
+           把这两个原样打出来，一眼就知道是 key 错还是额度问题。 */
+        err = cJSON_GetObjectItem(root, "errcode");
+        if (cJSON_IsNumber(err))
+        {
+            const cJSON *msg = cJSON_GetObjectItem(root, "errmsg");
+            printf("[weather] 接口返回失败（errcode=%d，errmsg=%s，当前城市码 %s）\n",
+                   err->valueint,
+                   (cJSON_IsString(msg) && msg->valuestring != NULL) ? msg->valuestring : "?",
+                   s_city_code);
+        }
         else
+        {
             printf("[weather] 返回结构不是预期的天气格式\n");
+        }
 
         cJSON_Delete(root);
         return false;
     }
 
-    wx_str(d->city, sizeof(d->city), ci, "city");
-    wx_str(d->upd, sizeof(d->upd), ci, "updateTime");
-    wx_str(d->hum, sizeof(d->hum), data, "shidu");
-    wx_str(d->quality, sizeof(d->quality), data, "quality");
-    wx_str(d->desc, sizeof(d->desc), f0, "type");
+    wx_str(d->city, sizeof(d->city), root, "city");
+    wx_str(d->upd, sizeof(d->upd), root, "update_time");
+    wx_str(d->hum, sizeof(d->hum), root, "humidity");
+    wx_air_level(d->quality, sizeof(d->quality), root, "air");
 
-    if (cJSON_IsString(wendu) && wendu->valuestring != NULL)
-        snprintf(d->temp, sizeof(d->temp), "%d", (int)(atof(wendu->valuestring) + 0.5));
+    /* wea 是今天的天气文字：晴 / 多云 / 小雨 */
+    wx_str(d->desc, sizeof(d->desc), root, "wea");
 
+    /* tem 是实况温度，接口给 "10.5" 这种带小数的，界面上取整更清爽 */
+    wx_temp_field(d->temp, sizeof(d->temp), root, "tem");
     {
-        char fx[24], fl[16], mtype[24], week[24];
-
-        wx_str(fx, sizeof(fx), f0, "fx");
-        wx_str(fl, sizeof(fl), f0, "fl");
-        snprintf(d->wind, sizeof(d->wind), "%s %s", fx, fl);
-
-        wx_str(mtype, sizeof(mtype), f1, "type");
-        wx_str(week, sizeof(week), f1, "week");
-        snprintf(d->m_desc, sizeof(d->m_desc), "%s %s", mtype, week);
+        char *dot = strchr(d->temp, '.');
+        if (dot != NULL)
+            *dot = '\0';
     }
 
-    wx_temp_field(d->t_high, sizeof(d->t_high), f0, "high");
-    wx_temp_field(d->t_low,  sizeof(d->t_low),  f0, "low");
-    wx_temp_field(d->m_high, sizeof(d->m_high), f1, "high");
-    wx_temp_field(d->m_low,  sizeof(d->m_low),  f1, "low");
+    {
+        char win[24], winp[16];
+
+        wx_str(win, sizeof(win), root, "win");
+        wx_str(winp, sizeof(winp), root, "win_speed");
+        snprintf(d->wind, sizeof(d->wind), "%s %s", win, winp);
+    }
+
+    wx_temp_field(d->t_high, sizeof(d->t_high), root, "tem_day");
+    wx_temp_field(d->t_low,  sizeof(d->t_low),  root, "tem_night");
 
     cJSON_Delete(root);
 
@@ -2796,7 +3047,37 @@ static bool wx_parse(const char *json, wx_data_t *d)
     return true;
 }
 
-/* 把最新数据画到界面上。只在 LVGL 线程里调用。 */
+/* 解析 free/week：{"data":[7 个对象]}，[0] 今天、[1] 明天 */
+static void wx_parse_future(const char *json, wx_data_t *d)
+{
+    cJSON *root = cJSON_Parse(json);
+    const cJSON *arr, *f1;
+    char wtype[24], date[24];
+
+    if (root == NULL)
+        return;
+
+    arr = cJSON_GetObjectItem(root, "data");
+    f1  = cJSON_IsArray(arr) ? cJSON_GetArrayItem(arr, 1) : NULL;
+
+    if (!cJSON_IsObject(f1))
+    {
+        cJSON_Delete(root);
+        return;
+    }
+
+    /* 这个接口没有 week 字段，只有 date（2026-12-03），
+       界面上只留月-日那一段，省得把年份也塞进去。 */
+    wx_str(wtype, sizeof(wtype), f1, "wea");
+    wx_str(date, sizeof(date), f1, "date");
+    snprintf(d->m_desc, sizeof(d->m_desc), "%s %s",
+             wtype, (strlen(date) >= 10) ? date + 5 : date);
+
+    wx_temp_field(d->m_high, sizeof(d->m_high), f1, "tem_day");
+    wx_temp_field(d->m_low,  sizeof(d->m_low),  f1, "tem_night");
+
+    cJSON_Delete(root);
+}/* 把最新数据画到界面上。只在 LVGL 线程里调用。 */
 static void wx_ui_apply(void)
 {
     wx_data_t d;
@@ -2877,8 +3158,24 @@ static void *wx_worker(void *arg)
 
         memset(&d, 0, sizeof(d));
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        ok = (wx_http_get(s_wx_body, sizeof(s_wx_body)) > 0) &&
-             wx_parse(s_wx_body, &d);
+        {
+            char path[256];
+            const char *code = (s_city_code[0] != '\0') ? s_city_code : WX_CITY_CODE_DEFAULT;
+
+            snprintf(path, sizeof(path), WX_PATH_TODAY_FMT,
+                     WX_API_APPID, WX_API_SECRET, code);
+            ok = (wx_http_get(path, s_wx_body, sizeof(s_wx_body)) > 0) &&
+                 wx_parse_today(s_wx_body, &d);
+
+            /* 明日那栏单独再拉一次；拉失败不影响今天的数据 */
+            if (ok)
+            {
+                snprintf(path, sizeof(path), WX_PATH_WEEK_FMT,
+                         WX_API_APPID, WX_API_SECRET, code);
+                if (wx_http_get(path, s_wx_body2, sizeof(s_wx_body2)) > 0)
+                    wx_parse_future(s_wx_body2, &d);
+            }
+        }
         clock_gettime(CLOCK_MONOTONIC, &t1);
         cost = (t1.tv_sec - t0.tv_sec) * 1000L +
                (t1.tv_nsec - t0.tv_nsec) / 1000000L;
@@ -2989,50 +3286,16 @@ static void notif_build(lv_obj_t *scr, int scr_w, int scr_h)
     lv_obj_align_to(g_notif_date, g_notif_clock, LV_ALIGN_OUT_BOTTOM_LEFT, 2, 0);
 
     /*
-     * 一排快捷开关：通知、WiFi。
+     * 这一排只留音量条，铺满整宽。
      *
-     * 蓝牙原来是第一个占位方块，板子上既没有蓝牙也没有对应脚本，
-     * 摆着只会让人去点、点了没反应，所以直接删掉。
-     * 两个方块落在 x = 0 / 252，右边音量条从 504 开始，宽度还是 220。
+     * 原来这里有"通知"和"WiFi"两个快捷方块：
+     *   通知那个只是占位，点了没有任何反应，留着只会让人去点；
+     *   WiFi 挪到工具箱，和"自动亮度""性能监视器"这些放在一起更好找。
      *
-     * WiFi 是真正能点的：点一下调 wifi.sh 开关无线，
-     * 下面的状态文字由 wifi_timer_cb 每秒同步一次。
+     * 下拉栏现在只管两件最常用的事：音量（旋钮 ADC）和亮度（背光）。
      */
-    static const char *sw_icon[2] = {LV_SYMBOL_BELL, LV_SYMBOL_WIFI};
-    static const char *sw_text[2] = {"通知", "WiFi 已关闭"};
-
-    for (int i = 0; i < 2; i++)
-    {
-        lv_obj_t *box = ui_sub_panel(g_notif_panel,
-                                     i * (NOTIF_SW_W + NOTIF_SW_GAP), 100,
-                                     NOTIF_SW_W, NOTIF_SW_H);
-
-        lv_obj_t *ic = ui_num_label(box, sw_icon[i], &lv_font_montserrat_28, COLOR_ACCENT);
-        lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 0);
-
-        lv_obj_t *tx = ui_cn_label(box, sw_text[i], COLOR_TEXT);
-        lv_obj_align(tx, LV_ALIGN_BOTTOM_MID, 0, 0);
-
-        if (i != 1)
-            continue;
-
-        g_wifi_icon = ic;
-        g_wifi_text = tx;
-
-        /*
-         * 图标和文字本身也是 clickable 的（lv_obj 默认带这个标志），
-         * 不打开 EVENT_BUBBLE 的话，点在字上事件就停在 label 里，
-         * 只有点方块四周的空白才响应 —— 体验上像"点不动"。
-         */
-        lv_obj_add_flag(ic, LV_OBJ_FLAG_EVENT_BUBBLE);
-        lv_obj_add_flag(tx, LV_OBJ_FLAG_EVENT_BUBBLE);
-        lv_obj_add_event_cb(box, wifi_box_cb, LV_EVENT_CLICKED, NULL);
-    }
-
-    /* 旋钮音量条：占满右侧剩下的宽度，旋钮一转就跟着走 */
-    int vol_x = 2 * (NOTIF_SW_W + NOTIF_SW_GAP);
-    int vol_w = (scr_w - 48) - vol_x;
-    lv_obj_t *vol = ui_sub_panel(g_notif_panel, vol_x, 100, vol_w, NOTIF_SW_H);
+    int vol_w = scr_w - 48;
+    lv_obj_t *vol = ui_sub_panel(g_notif_panel, 0, 100, vol_w, NOTIF_SW_H);
 
     lv_obj_t *v_ic = ui_num_label(vol, LV_SYMBOL_VOLUME_MAX, &lv_font_montserrat_28, COLOR_ACCENT);
     lv_obj_align(v_ic, LV_ALIGN_LEFT_MID, 0, 0);
@@ -3608,6 +3871,85 @@ static void home_weather_build(lv_obj_t *wx)
 }
 
 /*
+ * ===== 车速显示 =====
+ *
+ * 车速是加速度计积分算出来的（见 mpu6050.c），不是 CAN 上读的，
+ * 所以这里只负责"取数 → 刷文字"，200ms 一次，数字没变就不碰控件。
+ */
+static lv_obj_t *g_spd_val;    /* 大号车速数字 */
+static lv_obj_t *g_spd_unit;   /* 右边的 km/h */
+
+static void spd_timer_cb(lv_timer_t *t)
+{
+    /*
+     * shown 用 -2 当"还没画过"的哨兵：
+     *   -2 = 初始状态，-1 = 已显示 "--"（传感器没数据），>=0 = 显示的速度值。
+     * 这样三种状态互不混淆，不会因为 0 和 -1 撞车而漏刷。
+     */
+    static int shown = -2;
+    static lv_obj_t *shown_on;   /* shown 对应的那个 label，换界面后要作废 */
+    char buf[16];
+    int  v;
+
+    (void)t;
+
+    if (g_spd_val == NULL)
+        return;
+
+    /*
+     * 主页一旦重建（换主题、重进主页），g_spd_val 就是一个全新的 label，
+     * 初值是 "0"，但 shown 还留着上一轮的数值。这时若车速恰好没变，
+     * 下面那句 "v == shown" 会直接 return，界面上就永远卡着 "0"。
+     * 所以 label 一换，缓存立刻作废。
+     */
+    if (shown_on != g_spd_val)
+    {
+        shown_on = g_spd_val;
+        shown = -2;
+    }
+
+    /*
+     * 传感器还没起来（没找到设备 / 开机那 1 秒零点校准还没做完）时显示 "--"。
+     * 以前这里是静默 return，仪表一直挂着 "0"，用户分不清是车速真为 0
+     * 还是传感器压根没出数据 —— 调试时这一条信息很关键。
+     */
+    if (!mpu_accel_ok())
+    {
+        if (shown != -1)
+        {
+            shown = -1;
+            lv_label_set_text(g_spd_val, "--");
+
+            if (g_spd_unit != NULL)
+                lv_obj_align_to(g_spd_unit, g_spd_val, LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -6);
+        }
+
+        return;
+    }
+
+    v = (int)(mpu_accel_speed_kmh() + 0.5);
+
+    if (v < 0)
+        v = 0;
+    else if (v > 999)
+        v = 999;
+
+    if (v == shown)
+        return;
+
+    shown = v;
+    snprintf(buf, sizeof(buf), "%d", v);
+    lv_label_set_text(g_spd_val, buf);
+
+    /*
+     * 数字宽度变了，单位要跟着重新贴一次。
+     * 数字自己是 TOP_MID 对齐，变宽会自动重新居中，单位不会。
+     */
+    if (g_spd_unit != NULL)
+        lv_obj_align_to(g_spd_unit, g_spd_val, LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -6);
+}
+
+/*
  * 车辆卡片内容（卡片宽 392）
  *
  * 车速 / 水温 / 油量 / 车门状态，后面接 CAN / OBD 再刷新。
@@ -3620,16 +3962,16 @@ static void home_vehicle_build(lv_obj_t *veh)
      * 前面那版是把 "0 km/h" 整组居中，数字会被单位挤得偏左半个单位宽，
      * 看着像没对准卡片中线。这里改成数字自己占正中，单位挂右边。
      */
-    lv_obj_t *spd = ui_num_label(veh, "0", &lv_font_montserrat_42, COLOR_TEXT);
+    g_spd_val = ui_num_label(veh, "0", &lv_font_montserrat_42, COLOR_TEXT);
     /*
      * 让数字在"卡片顶 → 第一条分隔线(y=104)"这一块里垂直居中：
      * 42 号字行高 46，(104 - 46) / 2 = 29，所以 y 给 29。
      * 原来给 4 太贴卡片上沿，看着像没放正。
      */
-    lv_obj_align(spd, LV_ALIGN_TOP_MID, 0, 29);
+    lv_obj_align(g_spd_val, LV_ALIGN_TOP_MID, 0, 29);
 
-    lv_obj_t *spd_unit = ui_num_label(veh, "km/h", &lv_font_montserrat_14, COLOR_TEXT_DIM);
-    lv_obj_align_to(spd_unit, spd, LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -6);
+    g_spd_unit = ui_num_label(veh, "km/h", &lv_font_montserrat_14, COLOR_TEXT_DIM);
+    lv_obj_align_to(g_spd_unit, g_spd_val, LV_ALIGN_OUT_RIGHT_BOTTOM, 6, -6);
 
     ui_hline(veh, 0, 104, 360);
 
@@ -4009,6 +4351,13 @@ void car_ui_init(void)
     lux_probe();
     door_probe();
     door_apply_ui();
+
+    /*
+     * 加速度计：主页车速靠它积分，弹球的体感也共用这一个采样线程。
+     * 找不到设备（PC 上跑模拟）就只是车速不动，不影响别的功能。
+     */
+    mpu_accel_init();
+    lv_timer_create(spd_timer_cb, 200, NULL);
 
     /* 自动亮度每 500ms 跟着光线走一档 */
     lv_timer_create(bl_timer_cb, BL_PERIOD_MS, NULL);

@@ -51,6 +51,21 @@ void chat_client_push_profile(void);
 bool chat_client_friend_add(const char *nick);
 bool chat_client_friend_remove(const char *nick);
 
+/*
+ * 好友请求要对方点头，不再是一点就成：
+ *   friend_add 只是"发请求"，对方同意后服务器才推 friend 建立关系。
+ *   accept / reject 是"我收到请求后"的两个动作。
+ */
+bool chat_client_friend_accept(const char *nick);
+bool chat_client_friend_reject(const char *nick);
+
+/* 待我处理的好友请求：条数 / 第 idx 条的请求人昵称（越界返回 NULL） */
+int  chat_client_req_count(void);
+const char *chat_client_req_at(int idx);
+
+/* 处理完一条后从本地队列里删掉（服务器随后推的 freqs 会再校正一次） */
+void chat_client_req_drop(const char *nick);
+
 /* 群聊：建群 / 加群 / 退群 / 往某个群发消息 / 请求群列表 */
 bool chat_client_group_create(const char *name);
 bool chat_client_group_join(const char *name);

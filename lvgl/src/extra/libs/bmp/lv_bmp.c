@@ -135,7 +135,7 @@ static lv_res_t decoder_open(lv_img_decoder_t * decoder, lv_img_decoder_dsc_t * 
         memset(&b, 0x00, sizeof(b));
 
         lv_fs_res_t res = lv_fs_open(&b.f, dsc->src, LV_FS_MODE_RD);
-        if(res == LV_RES_OK) return LV_RES_INV;
+        if(res != LV_FS_RES_OK) return LV_RES_INV;
 
         uint8_t header[54];
         lv_fs_read(&b.f, header, 54, NULL);
@@ -152,7 +152,7 @@ static lv_res_t decoder_open(lv_img_decoder_t * decoder, lv_img_decoder_dsc_t * 
         b.row_size_bytes = ((b.bpp * b.px_width + 31) / 32) * 4;
 
         bool color_depth_error = false;
-        if(LV_COLOR_DEPTH == 32 && (b.bpp != 32 || b.bpp != 24)) {
+        if(LV_COLOR_DEPTH == 32 && b.bpp != 32 && b.bpp != 24) {
             LV_LOG_WARN("LV_COLOR_DEPTH == 32 but bpp is %d (should be 32 or 24)", b.bpp);
             color_depth_error = true;
         }
@@ -241,6 +241,7 @@ static void decoder_close(lv_img_decoder_t * decoder, lv_img_decoder_dsc_t * dsc
 {
     LV_UNUSED(decoder);
     bmp_dsc_t * b = dsc->user_data;
+    if(b == NULL) return;
     lv_fs_close(&b->f);
     lv_mem_free(dsc->user_data);
 

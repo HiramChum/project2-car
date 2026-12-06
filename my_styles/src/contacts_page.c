@@ -21,6 +21,7 @@
 #include "chat_ui_common.h"
 #include "chat_client.h"
 #include "chat_page.h"
+#include "chat_group_cache.h"
 #include "car_ui.h"
 #include "pinyin_ime.h"
 
@@ -63,6 +64,10 @@ static lv_obj_t *g_add_ta;      /* 输入对方昵称 */
 static lv_obj_t *g_add_hint;    /* 行下方的一行结果提示 */
 static pinyin_ime_t *g_add_kb;  /* 专供这一行的输入法（挂系统层） */
 
+/* ---- 群名输入行（建群 / 加入已有群） ---- */
+static lv_obj_t *g_room_ta;
+static pinyin_ime_t *g_room_kb;
+
 /* 前向声明：me_card_build 要用，但定义在弹窗那一节 */
 static void edit_btn_cb(lv_event_t *e);
 
@@ -95,6 +100,32 @@ static void pm_btn_cb(lv_event_t *e)
 
     if (nick == NULL)
         return;
+
+    /*
+     * 按钮灰了只是"看起来不能点"，真正拦人的是这里。
+     * 没加好友就私聊等于绕过了加好友这道社交门槛，必须拦掉。
+     */
+    if (!friends_contains(nick)) {
+        contacts_page_set_hint("先加好友才能私聊");
+        return;
+    }
+
+    if (!chat_client_is_online()) {
+        contacts_page_set_hint("未连接服务器，暂时私聊不了");
+        return;
+    }
+
+    /*
+     * 好友但不在线：仍然让他进聊天页 —— 历史记录都在本地，
+     * 看得到，也能先把话打出来。只是提醒一句"对方收不到"，
+     * 不然用户会以为发出去了，等半天没回音。
+     */
+    {
+        const roster_user_t *u = roster_find(nick);
+
+        if (u == NULL || !u->online)
+            contacts_page_set_hint("对方不在线，消息可能收不到");
+    }
 
     /* 设好私聊对象再跳聊天页，用户进去直接就能发 */
     chat_page_set_target(nick);
@@ -133,6 +164,375 @@ static void friend_btn_cb(lv_event_t *e)
      */
     friends_save();
     contacts_page_refresh();
+}
+
+/* ==================== 好友请求行 ==================== */
+
+static void req_accept_cb(lv_event_t *e)
+{
+    const char *nick = (const char *)lv_event_get_user_data(e);
+
+    if (nick == NULL)
+        return;
+
+    if (!chat_client_is_online()) {
+        contacts_page_set_hint("未连接服务器，处理不了请求");
+        return;
+    }
+
+    if (!chat_client_friend_accept(nick)) {
+        contacts_page_set_hint("发送失败：未连接服务器");
+        return;
+    }
+
+    /*
+     * 本地先删、界面先动，用户点了立刻有反应；
+     * 服务器随后推的 freqs 会再校正一遍，最终两边一致。
+     */
+    chat_client_req_drop(nick);
+    contacts_page_set_hint("已同意，双方成为好友");
+    contacts_page_refresh();
+}
+
+static void req_reject_cb(lv_event_t *e)
+{
+    const char *nick = (const char *)lv_event_get_user_data(e);
+
+    if (nick == NULL)
+        return;
+
+    if (!chat_client_is_online()) {
+        contacts_page_set_hint("未连接服务器，处理不了请求");
+        return;
+    }
+
+    if (!chat_client_friend_reject(nick)) {
+        contacts_page_set_hint("发送失败：未连接服务器");
+        return;
+    }
+
+    chat_client_req_drop(nick);
+    contacts_page_set_hint("已拒绝这条请求");
+    contacts_page_refresh();
+}
+
+/* 一条待处理的好友请求：谁请求的 + 拒绝 / 同意 */
+static void req_row_build(lv_obj_t *parent, const char *nick)
+{
+    lv_obj_t *row;
+    lv_obj_t *info;
+    lv_obj_t *btn;
+    lv_obj_t *lbl;
+
+    row = lv_obj_create(parent);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, ROW_H);
+    lv_obj_set_style_bg_color(row, COLOR_CARD, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(row, 14, 0);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_border_color(row, COLOR_ACCENT, 0);
+    lv_obj_set_style_pad_all(row, 10, 0);
+    lv_obj_set_style_pad_column(row, 10, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    chat_avatar_create(row, 36, nick, 0xC08A3E);
+
+    info = plain_box(row);
+    lv_obj_set_height(info, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(info, 1);
+    lv_obj_set_flex_flow(info, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(info, 2, 0);
+
+    cn_label(info, nick, COLOR_TEXT);
+    cn_label(info, "请求加你为好友", COLOR_TEXT_DIM);
+
+    btn = lv_btn_create(row);
+    lv_obj_set_size(btn, 54, 30);
+    lv_obj_set_style_bg_color(btn, COLOR_CARD, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(btn, 10, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_border_color(btn, COLOR_LINE, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_add_event_cb(btn, req_reject_cb, LV_EVENT_CLICKED, (void *)nick);
+
+    lbl = lv_label_create(btn);
+    lv_obj_add_style(lbl, &st_cn, 0);
+    lv_obj_set_style_text_color(lbl, COLOR_TEXT_DIM, 0);
+    lv_label_set_text(lbl, "拒绝");
+    lv_obj_center(lbl);
+
+    btn = lv_btn_create(row);
+    lv_obj_set_size(btn, 54, 30);
+    lv_obj_set_style_bg_color(btn, COLOR_ACCENT, 0);
+    lv_obj_set_style_radius(btn, 10, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_add_event_cb(btn, req_accept_cb, LV_EVENT_CLICKED, (void *)nick);
+
+    lbl = lv_label_create(btn);
+    lv_obj_add_style(lbl, &st_cn, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+    lv_label_set_text(lbl, "同意");
+    lv_obj_center(lbl);
+}
+
+/* ==================== 群聊行 ==================== */
+
+/* 我在不在这个群里：服务器推的成员名单里有没有我的昵称 */
+static bool group_has_me(const chat_group_t *g)
+{
+    const char *me = chat_client_my_nick();
+
+    if (g == NULL || me == NULL || me[0] == '\0')
+        return false;
+
+    for (int i = 0; i < g->member_cnt; i++) {
+        if (strcmp(g->members[i], me) == 0)
+            return true;
+    }
+
+    return false;
+}
+
+static void group_enter_cb(lv_event_t *e)
+{
+    const char *name = (const char *)lv_event_get_user_data(e);
+
+    if (name == NULL)
+        return;
+
+    if (!chat_client_is_online()) {
+        contacts_page_set_hint("未连接服务器，进不了群");
+        return;
+    }
+
+    /* 进群 = 切到"群会话"，私聊上下文会被 chat_page 自己清掉 */
+    chat_page_set_room(name);
+    car_ui_switch(CAR_PAGE_CHAT);
+}
+
+static void group_join_cb(lv_event_t *e)
+{
+    const char *name = (const char *)lv_event_get_user_data(e);
+
+    if (name == NULL)
+        return;
+
+    if (!chat_client_is_online()) {
+        contacts_page_set_hint("未连接服务器，加不了群");
+        return;
+    }
+
+    if (!chat_client_group_join(name)) {
+        contacts_page_set_hint("发送失败：未连接服务器");
+        return;
+    }
+
+    contacts_page_set_hint("已请求加入，等服务器确认");
+}
+
+static void group_leave_cb(lv_event_t *e)
+{
+    const char *name = (const char *)lv_event_get_user_data(e);
+    const char *cur;
+
+    if (name == NULL)
+        return;
+
+    if (!chat_client_is_online()) {
+        contacts_page_set_hint("未连接服务器，退不了群");
+        return;
+    }
+
+    if (!chat_client_group_leave(name)) {
+        contacts_page_set_hint("发送失败：未连接服务器");
+        return;
+    }
+
+    /*
+     * 人正站在这个群里打字，退群后必须把界面切回空状态 ——
+     * 不然他会对着一个已经不属于自己的群一直发消息，每条都被服务器拒绝。
+     */
+    cur = chat_page_get_room();
+    if (cur != NULL && strcmp(cur, name) == 0)
+        chat_page_set_room(NULL);
+
+    contacts_page_set_hint("已退群");
+}
+
+/* 一个群：群名 + 人数/成员 + 加入 或 进群/退群 */
+static void group_row_build(lv_obj_t *parent, const chat_group_t *g)
+{
+    lv_obj_t *row;
+    lv_obj_t *info;
+    lv_obj_t *btn;
+    lv_obj_t *lbl;
+    char buf[120];
+    int pos;
+    bool joined;
+
+    if (g == NULL)
+        return;
+
+    joined = group_has_me(g);
+
+    row = lv_obj_create(parent);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, ROW_H);
+    lv_obj_set_style_bg_color(row, COLOR_CARD, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(row, 14, 0);
+    lv_obj_set_style_border_width(row, 1, 0);
+    lv_obj_set_style_border_color(row, COLOR_LINE, 0);
+    lv_obj_set_style_pad_all(row, 10, 0);
+    lv_obj_set_style_pad_column(row, 10, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    chat_avatar_create(row, 36, g->name, 0x7A6BB5);
+
+    info = plain_box(row);
+    lv_obj_set_height(info, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(info, 1);
+    lv_obj_set_flex_flow(info, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(info, 2, 0);
+
+    cn_label(info, g->name, COLOR_TEXT);
+
+    /*
+     * 副标题写"3 人 · 甲/乙/丙"。
+     * 只写人数的话，用户进群前不知道里面都有谁；
+     * 成员名单服务器本来就推了，顺手画出来不花额外流量。
+     */
+    pos = snprintf(buf, sizeof(buf), "%d 人", g->member_cnt);
+    for (int i = 0; i < g->member_cnt && pos < (int)sizeof(buf) - 8; i++)
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s%s",
+                        (i == 0) ? " · " : "/", g->members[i]);
+
+    cn_label(info, buf, COLOR_TEXT_DIM);
+
+    if (joined) {
+        btn = lv_btn_create(row);
+        lv_obj_set_size(btn, 50, 30);
+        lv_obj_set_style_bg_color(btn, COLOR_CARD, 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(btn, 10, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, COLOR_LINE, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+        lv_obj_add_event_cb(btn, group_leave_cb, LV_EVENT_CLICKED, (void *)g->name);
+
+        lbl = lv_label_create(btn);
+        lv_obj_add_style(lbl, &st_cn, 0);
+        lv_obj_set_style_text_color(lbl, COLOR_TEXT_DIM, 0);
+        lv_label_set_text(lbl, "退群");
+        lv_obj_center(lbl);
+
+        btn = lv_btn_create(row);
+        lv_obj_set_size(btn, 50, 30);
+        lv_obj_set_style_bg_color(btn, COLOR_ACCENT, 0);
+        lv_obj_set_style_radius(btn, 10, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+        lv_obj_add_event_cb(btn, group_enter_cb, LV_EVENT_CLICKED, (void *)g->name);
+
+        lbl = lv_label_create(btn);
+        lv_obj_add_style(lbl, &st_cn, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+        lv_label_set_text(lbl, "进群");
+        lv_obj_center(lbl);
+    } else {
+        btn = lv_btn_create(row);
+        lv_obj_set_size(btn, 50, 30);
+        lv_obj_set_style_bg_color(btn, COLOR_ACCENT, 0);
+        lv_obj_set_style_radius(btn, 10, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+        lv_obj_add_event_cb(btn, group_join_cb, LV_EVENT_CLICKED, (void *)g->name);
+
+        lbl = lv_label_create(btn);
+        lv_obj_add_style(lbl, &st_cn, 0);
+        lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+        lv_label_set_text(lbl, "加入");
+        lv_obj_center(lbl);
+    }
+}
+
+/* ==================== 建群 ==================== */
+
+static void group_do(void)
+{
+    char name[GROUP_NAME_LEN];
+    const char *txt;
+    int len;
+
+    if (g_room_ta == NULL)
+        return;
+
+    txt = lv_textarea_get_text(g_room_ta);
+    if (txt == NULL || txt[0] == '\0')
+        return;
+
+    while (*txt == ' ')
+        txt++;
+
+    snprintf(name, sizeof(name), "%s", txt);
+
+    len = (int)strlen(name);
+    while (len > 0 && name[len - 1] == ' ')
+        name[--len] = '\0';
+
+    if (name[0] == '\0')
+        return;
+
+    if (!chat_client_is_online()) {
+        contacts_page_set_hint("未连接服务器，建不了群");
+        return;
+    }
+
+    /*
+     * 建群和加群共用这一个入口：服务器遇到重名会当成"加入已有群"，
+     * 所以用户输一个已存在的群名，效果就是加群，不用记两套操作。
+     */
+    if (!chat_client_group_create(name)) {
+        contacts_page_set_hint("发送失败：未连接服务器");
+        return;
+    }
+
+    contacts_page_set_hint("已发送，重名则自动加入该群");
+    lv_textarea_set_text(g_room_ta, "");
+}
+
+static void room_ta_cb(lv_event_t *e)
+{
+    if (lv_event_get_code(e) != LV_EVENT_FOCUSED)
+        return;
+
+    pinyin_ime_set_textarea(g_room_kb, g_room_ta);
+    pinyin_ime_show(g_room_kb, true);
+}
+
+static void room_kb_ready_cb(void *user)
+{
+    (void)user;
+
+    pinyin_ime_show(g_room_kb, false);
+
+    /* 不清焦点的话，再点同一个输入框不会重新触发 FOCUSED，键盘弹不出来 */
+    if (g_room_ta != NULL)
+        lv_obj_clear_state(g_room_ta, LV_STATE_FOCUSED);
+
+    group_do();
+}
+
+static void group_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    group_do();
 }
 
 /* ==================== 添加好友 ==================== */
@@ -249,15 +649,21 @@ static void section_build(lv_obj_t *parent, const char *title)
     lv_obj_set_style_pad_bottom(l, 2, 0);
 }
 
+/*
+ * 一行联系人。[in_friend_list] 决定"好友按钮"的语义：
+ *   在好友列表里 —— 这里是通讯录，按钮是"删好友"；
+ *   在在线列表里 —— 这里是发现陌生人的地方，陌生人显示"加好友"，
+ *                  已经是好友的显示"已添加"且不可点（免得误删）。
+ */
 static void row_build(lv_obj_t *parent, const char *nick, const char *sign,
-                      uint32_t color, bool online, bool is_me)
+                      uint32_t color, bool online, bool is_me,
+                      bool in_friend_list)
 {
     lv_obj_t *row;
     lv_obj_t *info;
     lv_obj_t *dot;
     lv_obj_t *btn;
     lv_obj_t *lbl;
-    char buf[64];
 
     row = lv_obj_create(parent);
     lv_obj_set_width(row, LV_PCT(100));
@@ -312,39 +718,70 @@ static void row_build(lv_obj_t *parent, const char *nick, const char *sign,
         return;
     }
 
-    if (online) {
+    /*
+     * 私聊按钮永远都在，但只有好友才是实心可点的。
+     *
+     * 灰掉而不是干脆不显示：按钮消失会让行宽忽宽忽窄，
+     * 而且用户不知道"这里本来能私聊，只是我还没加好友"。
+     * 离线的好友也算可点 —— 进去还能翻历史记录，只是发不出去。
+     */
+    {
+        bool can_pm = friends_contains(nick);
+
         btn = lv_btn_create(row);
         lv_obj_set_size(btn, 60, 30);
-        lv_obj_set_style_bg_color(btn, COLOR_ACCENT, 0);
+        lv_obj_set_style_bg_color(btn, can_pm ? COLOR_ACCENT : COLOR_LINE, 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
         lv_obj_set_style_radius(btn, 10, 0);
         lv_obj_set_style_shadow_width(btn, 0, 0);
         lv_obj_add_event_cb(btn, pm_btn_cb, LV_EVENT_CLICKED, (void *)nick);
 
         lbl = lv_label_create(btn);
         lv_obj_add_style(lbl, &st_cn, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+        lv_obj_set_style_text_color(lbl,
+                                    can_pm ? lv_color_white() : COLOR_TEXT_DIM,
+                                    0);
         lv_label_set_text(lbl, "私聊");
         lv_obj_center(lbl);
     }
 
-    btn = lv_btn_create(row);
-    lv_obj_set_size(btn, 60, 30);
-    lv_obj_set_style_bg_color(btn, COLOR_CARD, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(btn, 10, 0);
-    lv_obj_set_style_border_width(btn, 1, 0);
-    lv_obj_set_style_border_color(btn, COLOR_LINE, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_add_event_cb(btn, friend_btn_cb, LV_EVENT_CLICKED, (void *)nick);
+    {
+        bool is_friend = friends_contains(nick);
+        const char *txt;
+        lv_color_t fg;
 
-    snprintf(buf, sizeof(buf), friends_contains(nick) ? "删好友" : "加好友");
+        btn = lv_btn_create(row);
+        lv_obj_set_size(btn, 60, 30);
+        lv_obj_set_style_bg_color(btn, COLOR_CARD, 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(btn, 10, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_border_color(btn, COLOR_LINE, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
 
-    lbl = lv_label_create(btn);
-    lv_obj_add_style(lbl, &st_cn, 0);
-    lv_obj_set_style_text_color(lbl,
-                                friends_contains(nick) ? COLOR_TEXT_DIM : COLOR_ACCENT, 0);
-    lv_label_set_text(lbl, buf);
-    lv_obj_center(lbl);
+        if (in_friend_list) {
+            /* 通讯录里：这是全界面唯一能删好友的地方 */
+            txt = "删好友";
+            fg = COLOR_TEXT_DIM;
+            lv_obj_add_event_cb(btn, friend_btn_cb, LV_EVENT_CLICKED,
+                                (void *)nick);
+        } else if (is_friend) {
+            /* 已经加过了：这里不给删，否则在"发现陌生人"的列表里误点就丢好友 */
+            txt = "已添加";
+            fg = COLOR_TEXT_DIM;
+        } else {
+            txt = "加好友";
+            fg = COLOR_ACCENT;
+            lv_obj_add_event_cb(btn, friend_btn_cb, LV_EVENT_CLICKED,
+                                (void *)nick);
+        }
+
+        lbl = lv_label_create(btn);
+        lv_obj_add_style(lbl, &st_cn, 0);
+        lv_obj_set_style_text_color(lbl, fg, 0);
+        lv_label_set_text(lbl, txt);
+        lv_obj_center(lbl);
+    }
 }
 
 /* ==================== 我的资料卡 ==================== */
@@ -719,6 +1156,19 @@ void contacts_page_refresh(void)
 
     lv_obj_clean(g_list);
 
+    /* ---- 好友请求：有待处理才显示，放最上面才有存在感 ---- */
+    if (chat_client_req_count() > 0) {
+        snprintf(buf, sizeof(buf), "好友请求 · %d", chat_client_req_count());
+        section_build(g_list, buf);
+
+        for (int i = 0; i < chat_client_req_count(); i++) {
+            const char *nick = chat_client_req_at(i);
+
+            if (nick != NULL)
+                req_row_build(g_list, nick);
+        }
+    }
+
     /* ---- 在线分组 ---- */
     snprintf(buf, sizeof(buf), "在线 · %d", roster_count());
     section_build(g_list, buf);
@@ -730,38 +1180,67 @@ void contacts_page_refresh(void)
             continue;
 
         row_build(g_list, u->nick, u->sign, u->color, true,
-                  strcmp(u->nick, chat_user_get()->nick) == 0);
+                  strcmp(u->nick, chat_user_get()->nick) == 0, false);
         online_cnt++;
     }
 
     if (online_cnt == 0)
         section_build(g_list, "  暂无人在线（连上服务器后会自动出现）");
 
-    /* ---- 离线好友分组：好友里不在在线名单的那些 ---- */
-    section_build(g_list, "好友");
+    /*
+     * ---- 好友分组：我的通讯录 ----
+     *
+     * 好友名单是本地落盘的，和在线状态完全解耦：对方下线、关机、几天后再来，
+     * 这个人依然在这个列表里，私聊记录也还在本地 —— 这就是"下线也能找到他"。
+     *
+     * 所以在线的好友这里也会再出现一次（和上面的在线列表重复），这是故意的：
+     * 上面的列表用来"发现陌生人并加好友"，这个列表是我的通讯录，
+     * 不因对方下线而变短。绿点/灰点告诉你他现在在不在。
+     */
+    snprintf(buf, sizeof(buf), "好友 · %d", friends_count());
+    section_build(g_list, buf);
 
     {
-        int offline_cnt = 0;
+        int shown = 0;
 
         for (int i = 0; i < friends_count(); i++) {
             const char *nick = friends_at(i);
             const roster_user_t *u;
+            bool online;
 
             if (nick == NULL)
                 continue;
 
             u = roster_find(nick);
-            if (u != NULL && u->online)
-                continue;       /* 在线的已经在上面显示过了 */
+            online = (u != NULL && u->online);
 
             row_build(g_list, nick, (u != NULL) ? u->sign : "",
-                      (u != NULL) ? u->color : 0x8A8580, false, false);
-            offline_cnt++;
+                      (u != NULL) ? u->color : 0x8A8580, online, false, true);
+            shown++;
         }
 
-        if (offline_cnt == 0)
-            section_build(g_list, "  还没有离线好友（在线用户点加好友即可）");
+        if (shown == 0)
+            section_build(g_list, "  还没有好友（在上面的在线列表里点加好友）");
     }
+
+    /*
+     * ---- 群聊分组 ----
+     * 数据来自 group_cache：服务器推过就转正，没推过的是上次留下的缓存。
+     * 我在群里的显示"进群/退群"，不在的显示"加入" —— 判断依据是
+     * 服务器推来的成员名单里有没有我的昵称。
+     */
+    snprintf(buf, sizeof(buf), "群聊 · %d", group_cache_count());
+    section_build(g_list, buf);
+
+    for (int i = 0; i < group_cache_count(); i++) {
+        const chat_group_t *g = group_cache_at(i);
+
+        if (g != NULL)
+            group_row_build(g_list, g);
+    }
+
+    if (group_cache_count() == 0)
+        section_build(g_list, "  还没有群（上面输入群名就能建一个）");
 
     me_card_build();
 }
@@ -862,6 +1341,41 @@ void contacts_page_build(lv_obj_t *parent)
     lv_obj_set_width(g_add_hint, LV_PCT(100));
     lv_obj_set_style_text_align(g_add_hint, LV_TEXT_ALIGN_LEFT, 0);
 
+    /* 群名输入行：输群名 + 建群（群名已存在时服务器自动当加入处理） */
+    row = plain_box(root);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, 44);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, 8, 0);
+
+    g_room_ta = lv_textarea_create(row);
+    lv_obj_set_height(g_room_ta, 40);
+    lv_obj_set_flex_grow(g_room_ta, 1);
+    lv_textarea_set_one_line(g_room_ta, true);
+    lv_textarea_set_max_length(g_room_ta, GROUP_NAME_LEN - 1);
+    lv_textarea_set_placeholder_text(g_room_ta, "输入群名，建群或加入");
+    lv_obj_add_style(g_room_ta, &st_cn, 0);
+    lv_obj_set_style_bg_color(g_room_ta, COLOR_CARD, 0);
+    lv_obj_set_style_radius(g_room_ta, 12, 0);
+    lv_obj_set_style_border_width(g_room_ta, 1, 0);
+    lv_obj_set_style_border_color(g_room_ta, COLOR_LINE, 0);
+    lv_obj_add_event_cb(g_room_ta, room_ta_cb, LV_EVENT_ALL, NULL);
+
+    btn = lv_btn_create(row);
+    lv_obj_set_size(btn, 88, 40);
+    lv_obj_set_style_bg_color(btn, COLOR_ACCENT, 0);
+    lv_obj_set_style_radius(btn, 12, 0);
+    lv_obj_set_style_shadow_width(btn, 0, 0);
+    lv_obj_add_event_cb(btn, group_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl = lv_label_create(btn);
+    lv_obj_add_style(lbl, &st_cn, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+    lv_label_set_text(lbl, "建群");
+    lv_obj_center(lbl);
+
     /* 列表 */
     g_list = lv_obj_create(root);
     lv_obj_set_width(g_list, LV_PCT(100));
@@ -881,6 +1395,12 @@ void contacts_page_build(lv_obj_t *parent)
     pinyin_ime_set_ok_text(g_add_kb, "添加");
     pinyin_ime_set_ready_cb(g_add_kb, add_kb_ready_cb, NULL);
     pinyin_ime_show(g_add_kb, false);
+
+    /* 群名输入行同样配一个输入法：两个输入框共用一个键盘会抢归属指针 */
+    g_room_kb = pinyin_ime_create(lv_layer_sys(), w, DIALOG_KB_H);
+    pinyin_ime_set_ok_text(g_room_kb, "建群");
+    pinyin_ime_set_ready_cb(g_room_kb, room_kb_ready_cb, NULL);
+    pinyin_ime_show(g_room_kb, false);
 
     /* 资料卡和列表都建好了，先画一遍（此时可能还没连上服务器） */
     contacts_page_refresh();

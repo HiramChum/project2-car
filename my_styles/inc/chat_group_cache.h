@@ -25,7 +25,7 @@
 #define GROUP_MEMBER_MAX  16
 #define GROUP_NICK_LEN    24
 
-/* 相对路径，跟着启动目录走 */
+/* 落在 demo 所在目录（main.c 启动时已把 cwd 固定到可执行文件目录） */
 #define GROUP_CACHE_FILE  "chat_groups.txt"
 
 typedef struct {

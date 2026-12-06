@@ -53,6 +53,23 @@ bool mpu_accel_read(mpu_accel_t *out);
 double mpu_accel_tilt_x(void);
 double mpu_accel_tilt_y(void);
 
+/*
+ * 转向量（-1 ~ +1）：自动挑倾斜最明显的那个轴。
+ * 各板子装配朝向不同，左右倾斜可能落在 X 也可能落在 Y，
+ * 用这个接口就不用为每块板改代码。想固定轴：export MPU_TILT_AXIS=x
+ */
+double mpu_accel_tilt_steer(void);
+
+/*
+ * 车速估算（km/h）。默认是"演示模式"：把三轴运动幅值映射成速度，
+ * 手摇、晃板子时数字跟着变，一停手几百毫秒内归零 —— 原地摇晃没有真实
+ * 位移，积分法在这种场景下只会缓慢爬升、停下也不肯归零，效果不好。
+ * export MPU_SPEED_MODE=real 切回"真车模式"：单轴加速度对时间积分，带死区、
+ * 静止归零和慢漏，车头方向落在哪根轴用 MPU_SPEED_AXIS=x/y/z 指定。
+ * 只在本机自算，没有 CAN/OBD 时给仪表盘一个"会动"的数。
+ */
+double mpu_accel_speed_kmh(void);
+
 /* 停掉采样线程（正常流程不需要调，进程退出时内核会回收） */
 void mpu_accel_shutdown(void);
 

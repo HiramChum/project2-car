@@ -1,7 +1,7 @@
 /*
  * 本地聊天记录（掉电不丢的那一份）
  *
- * 只存"人说的话"：大厅、群聊、私聊三种。
+ * 只存"人说的话"：群聊、私聊两种（大厅已取消）。
  * 系统提示（"xxx 加入聊天室"这类）不入库 —— 它们是瞬时状态，
  * 重启后重放出来只会让人以为有人刚上线，纯属误导。
  *
@@ -22,7 +22,7 @@
 /* 单条正文上限 */
 #define CHAT_HISTORY_TEXT_LEN 320
 
-/* 落盘文件。和 chat_profile.txt 一样是相对路径，跟着启动目录走 */
+/* 落盘文件。和 chat_profile.txt 一样落在 demo 所在目录（main.c 已固定 cwd） */
 #define CHAT_HISTORY_FILE     "chat_history.txt"
 
 /* 读盘。启动时在 chat_history_replay() 之前调用一次 */

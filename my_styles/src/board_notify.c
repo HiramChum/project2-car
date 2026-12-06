@@ -248,7 +248,11 @@ static void led_set(int idx, int on)
         /*
          * 写失败基本只有两种可能：节点被删了、权限变了。
          * 继续重试只会刷屏，干脆把这个 fd 关掉，后面不再碰它。
+         * 这里必须留一行日志 —— 不然"灯不闪"就完全没有线索可查。
          */
+        printf("[提示] %s 写不进去，已停用这个灯\n", l->name);
+        fflush(stdout);
+
         close(l->fd);
         l->fd = -1;
     }
@@ -314,20 +318,26 @@ static int led_add_gpio(int n)
     if (access(base, F_OK) != 0) {
         snprintf(num, sizeof(num), "%d", n);
 
-        if (write_str("/sys/class/gpio/export", num) != 0)
+        if (write_str("/sys/class/gpio/export", num) != 0) {
+            printf("[提示] GPIO%d export 失败：内核没开 gpio sysfs，或这个脚被别的驱动占了\n", n);
             return -1;
+        }
 
         usleep(30000);      /* export 是异步建目录的 */
 
-        if (access(base, F_OK) != 0)
+        if (access(base, F_OK) != 0) {
+            printf("[提示] GPIO%d export 后目录没出来，跳过\n", n);
             return -1;
+        }
     }
 
     /* 必须设成输出，否则 value 是只读的 */
     snprintf(path, sizeof(path), "%s/direction", base);
 
-    if (write_str(path, "out") != 0)
+    if (write_str(path, "out") != 0) {
+        printf("[提示] GPIO%d 设成输出失败，跳过\n", n);
         return -1;
+    }
 
     snprintf(path, sizeof(path), "%s/value", base);
 
@@ -391,8 +401,13 @@ static int scan_leds(char (*names)[64], char (*paths)[200], int max)
         if (access(path, W_OK) != 0)
             continue;               /* 不可写的节点直接跳过 */
 
-        if (name_score(de->d_name) >= 3)
-            continue;               /* 蜂鸣器节点，留给蜂鸣器 */
+        /*
+         * >= 2 一律跳过：3 是蜂鸣器节点，2 是 SD / WiFi / 电源这些系统灯。
+         * 系统灯平时自己就在闪，拿来当"来消息"提示没人分得清；
+         * 板子上只有这种灯时宁可算没找到，交给下面的裸 GPIO 兜底。
+         */
+        if (name_score(de->d_name) >= 2)
+            continue;
 
         snprintf(names[cnt], 64, "%s", de->d_name);
         snprintf(paths[cnt], 200, "%s", path);
@@ -490,6 +505,24 @@ static void probe_leds(void)
 
         for (i = 0; i < cnt; i++)
             led_add(paths[i], names[i]);
+    }
+
+    /*
+     * 兜底：RK3568 EVB 上四颗用户灯是裸 GPIO（120/121/123/124），
+     * leds 子系统里一个都扫不到，所以上面扫完还是空就得自己 export。
+     *
+     * 不写死路径的原因：export 失败就跳过，换块板子顶多是不亮，
+     * 不会去驱动别的引脚 —— 这比"猜一个节点名然后写坏外设"安全得多。
+     */
+    if (s_led_cnt == 0) {
+        static const int KNOWN[] = {120, 121, 123, 124};
+        int k;
+
+        for (k = 0; k < (int)(sizeof(KNOWN) / sizeof(KNOWN[0])); k++)
+            led_add_gpio(KNOWN[k]);
+
+        if (s_led_cnt > 0)
+            printf("[提示] leds 里没有用户灯，改用裸 GPIO 120/121/123/124\n");
     }
 }
 
@@ -589,26 +622,62 @@ static int gen_beep_wav(const char *path)
     return 0;
 }
 
-/* aplay 在不在。板子上一般都有（alsa-utils 的标配） */
-static int has_aplay(void)
+/*
+ * 挑一个能播 wav 的命令，按"能不能出声"来判断，而不是"装没装 aplay"。
+ *
+ * 之前只认 aplay，板子 rootfs 是裁剪过的、没带 alsa-utils，
+ * 于是探测直接判失败 —— 明明有喇叭、mplayer 也在，提示音却一声不响。
+ * 这就是"蜂鸣器不工作"的真正原因，不是接线问题。
+ */
+static char s_player[128];      /* 选中的播放器路径，选一次就记住 */
+
+static const char *audio_player(void)
 {
-    return access("/usr/bin/aplay", X_OK) == 0 ||
-           access("/bin/aplay", X_OK) == 0 ||
-           access("/usr/local/bin/aplay", X_OK) == 0;
+    static const char *cands[] = {
+        "/usr/bin/aplay", "/bin/aplay", "/usr/local/bin/aplay",
+        "/usr/bin/mplayer", "/usr/local/bin/mplayer",
+        "/opt/bin/mplayer", "/bin/mplayer"
+    };
+    int i;
+
+    if (s_player[0] != '\0')
+        return s_player;
+
+    for (i = 0; i < (int)(sizeof(cands) / sizeof(cands[0])); i++) {
+        if (access(cands[i], X_OK) == 0) {
+            snprintf(s_player, sizeof(s_player), "%s", cands[i]);
+            return s_player;
+        }
+    }
+
+    return NULL;
+}
+
+/* mplayer 和 aplay 的参数完全不同，命令行要分开拼 */
+static int player_is_mplayer(const char *bin)
+{
+    return strstr(bin, "mplayer") != NULL;
 }
 
 static int probe_beep_audio(void)
 {
-    const char *env = getenv("BOARD_BEEP_AUDIO");
+    const char *env  = getenv("BOARD_BEEP_AUDIO");
+    const char *bin;
 
     /* 用户没明确要求、又没有声卡，就别白费劲生成文件 */
     if (env == NULL || env[0] != '1') {
-        if (access("/dev/snd/controlC0", F_OK) != 0)
+        if (access("/dev/snd", F_OK) != 0)
             return -1;
     }
 
-    if (!has_aplay())
+    bin = audio_player();
+
+    if (bin == NULL) {
+        printf("[提示] aplay 和 mplayer 都没有，提示音放不出来\n");
         return -1;
+    }
+
+    printf("[提示] 提示音用 %s 播放\n", bin);
 
     snprintf(s_wav, sizeof(s_wav), "/tmp/board_notify_beep.wav");
 
@@ -875,6 +944,21 @@ static int probe_beep(void)
         return 0;
 
     /*
+     * 3.5) 裸 GPIO 蜂鸣器。
+     *
+     * RK3568 EVB 上蜂鸣器是 GPIO111，有源（拉高就自己振荡），
+     * leds 子系统里没有对应节点，所以上面几步全都扫不到。
+     * 和用户灯（120/121/123/124）是同一套路，必须自己 export。
+     *
+     * 放在 PWM 和扬声器前面：真蜂鸣器比喇叭"滴"一声更像提示音，
+     * 而且不占音频通道，不会跟影音页抢设备。
+     */
+    if (beep_add_gpio(111) == 0) {
+        printf("[提示] 蜂鸣器用裸 GPIO111（有源）\n");
+        return 0;
+    }
+
+    /*
      * 4) 自动试 PWM —— 但只在板子上没有背光的时候才试。
      *
      * 背光就是 PWM 驱动的，这块 RK3568 EVB 上 /sys/class/backlight 里
@@ -961,9 +1045,23 @@ static void beep_set(int on)
          * 而且是在后台线程里跑，不影响界面。
          */
         if (on) {
-            char cmd[160];
+            const char *bin = audio_player();
+            char        cmd[256];
 
-            snprintf(cmd, sizeof(cmd), "aplay -q %s >/dev/null 2>&1", s_wav);
+            if (bin == NULL)
+                return;
+
+            /*
+             * 输出全丢 /dev/null：mplayer 一启动就爱往终端刷版本信息，
+             * 车机上那个控制台是调试用的，不能被提示音刷满。
+             */
+            if (player_is_mplayer(bin))
+                snprintf(cmd, sizeof(cmd),
+                         "%s -really-quiet -vo null -nolirc -nojoystick %s >/dev/null 2>&1",
+                         bin, s_wav);
+            else
+                snprintf(cmd, sizeof(cmd), "%s -q %s >/dev/null 2>&1", bin, s_wav);
+
             system(cmd);
         }
     }

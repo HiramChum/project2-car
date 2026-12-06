@@ -37,6 +37,7 @@
 #include "game_page.h"
 #include "ttt.h"
 #include "game_ui_common.h"
+#include "pinball_page.h"
 
 /* ===== 车机配色（与 car_ui.c 一致） ===== */
 #define COLOR_BG        GAME_COLOR_BG
@@ -63,7 +64,8 @@
 #define INFO_CARD_H     424
 #define CARD_PAD        GAME_CARD_PAD
 
-#define GAME_NET_PORT   9009
+#define GAME_NET_PORT   9010
+#define GAME_NET_TRIES  10       /* 9010 起连试 10 个端口，被占就自动顺延 */
 #define AI_DELAY_MS     420      /* AI 落子前停顿一下，太快了像瞬间开挂 */
 
 /* 模式 */
@@ -97,6 +99,10 @@ static lv_obj_t *g_net_state;
 static lv_obj_t *g_net_addr;
 static lv_obj_t *g_net_proto;
 static lv_obj_t *g_net_tip;
+static lv_obj_t *g_layer_ttt;      /* 井字棋整层容器 */
+static lv_obj_t *g_layer_pb;       /* 弹球整层容器 */
+static lv_obj_t *g_sw_btn[2];      /* 顶部切换按钮 */
+static lv_obj_t *g_sw_lbl[2];
 
 static ttt_board_t g_board;
 static int  g_mode = MODE_AI;
@@ -119,8 +125,11 @@ static int s_client_fd = -1;
 static pthread_mutex_t s_fd_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t s_net_tid;
 static bool s_net_running;
+static int s_net_port = GAME_NET_PORT;   /* 实际绑上的端口，被占时会自动顺延 */
 
-/* 取本机可用的局域网 IPv4，用于在界面上告诉用户该连哪个地址 */
+/* 取本机可用的局域网 IPv4，用于在界面上告诉用户该连哪个地址。
+ * 游戏只走有线网，网卡开着且有非回环地址就用它；没有就报 127.0.0.1。
+ * bind 用的是 INADDR_ANY，其实哪张网卡都能连进来，界面上只显示一个。 */
 static void local_ip(char *out, int len)
 {
     struct ifaddrs *ifa = NULL;
@@ -151,6 +160,7 @@ static void local_ip(char *out, int len)
             continue;
 
         sin = (struct sockaddr_in *)(void *)p->ifa_addr;
+
         inet_ntop(AF_INET, &sin->sin_addr, out, (size_t)len);
         break;
     }
@@ -170,6 +180,7 @@ static void board_refresh(void)
     ttt_result_t r;
     int i;
     char buf[96];
+
 
     has_win = ttt_win_line(&g_board, line);
     r = ttt_result(&g_board);
@@ -257,8 +268,14 @@ static void board_refresh(void)
         lv_obj_set_style_text_color(g_net_state, COLOR_ACCENT, 0);
     }
 
-    snprintf(buf, sizeof(buf), "本机 %s : %d", g_ip, GAME_NET_PORT);
+    snprintf(buf, sizeof(buf), "本机 %s : %d", g_ip, s_net_port);
     lv_label_set_text(g_net_addr, buf);
+
+    if (g_net_proto != NULL)
+    {
+        snprintf(buf, sizeof(buf), "协议 TCP %d  MOVE 0~8 / RESET", s_net_port);
+        lv_label_set_text(g_net_proto, buf);
+    }
 }
 
 static void mode_refresh(void)
@@ -544,32 +561,47 @@ static void *net_thread(void *arg)
 
 static void net_start(void)
 {
-    int fd;
+    int fd = -1;
     int one = 1;
+    int port;
     struct sockaddr_in addr;
 
     if (s_net_running)
         return;
 
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-
-    if (fd < 0)
-    {
-        printf("[game] socket 创建失败，联机模式不可用\n");
-        return;
-    }
-
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (int)sizeof(one));
-
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(GAME_NET_PORT);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    /* 端口可能被别的进程占着（wpa_supplicant 就抢过 9009），
+     * 所以从 GAME_NET_PORT 开始挨个试，第一个能绑上的就用它，
+     * 被占也不用改代码重编，界面上会显示实际端口。 */
+    for (port = GAME_NET_PORT; port < GAME_NET_PORT + GAME_NET_TRIES; port++)
     {
-        printf("[game] 端口 %d 绑定失败：%s\n", GAME_NET_PORT, strerror(errno));
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+
+        if (fd < 0)
+        {
+            printf("[game] socket 创建失败，联机模式不可用\n");
+            return;
+        }
+
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (int)sizeof(one));
+
+        addr.sin_port = htons((unsigned short)port);
+
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+            break;
+
+        printf("[game] 端口 %d 绑定失败（%s），换下一个\n", port, strerror(errno));
         close(fd);
+        fd = -1;
+    }
+
+    if (fd < 0)
+    {
+        printf("[game] %d~%d 全部被占用，联机模式不可用\n",
+               GAME_NET_PORT, GAME_NET_PORT + GAME_NET_TRIES - 1);
         return;
     }
 
@@ -581,6 +613,7 @@ static void net_start(void)
     }
 
     s_listen_fd = fd;
+    s_net_port = port;
 
     if (pthread_create(&s_net_tid, NULL, net_thread, NULL) != 0)
     {
@@ -591,7 +624,8 @@ static void net_start(void)
     }
 
     s_net_running = true;
-    printf("[game] 井字棋 TCP 服务已启动：%s:%d\n", g_ip, GAME_NET_PORT);
+    printf("[game] 井字棋 TCP 服务已启动：%s:%d\n", g_ip, s_net_port);
+    board_refresh();
 }
 
 /* ==================== 对局流程 ==================== */
@@ -727,9 +761,14 @@ static void net_poll_cb(lv_timer_t *t)
 
             /* 联机模式下有人连进来就开新局，避免接着一盘半截的棋 */
             if (g_mode == MODE_NET)
+            {
                 new_game();
+            }
             else
+            {
                 board_refresh();
+                net_send_state();
+            }
             break;
 
         case GEV_DISCONNECT:
@@ -756,6 +795,7 @@ static void net_poll_cb(lv_timer_t *t)
         case GEV_HELLO:
             snprintf(g_peer_name, sizeof(g_peer_name), "%s", ev.name);
             board_refresh();
+            net_send_state();
             break;
 
         default:
@@ -841,7 +881,7 @@ static void build_info(lv_obj_t *card)
     g_net_addr = game_label(panel, "", COLOR_TEXT_DIM);
     lv_obj_set_pos(g_net_addr, 0, 28);
 
-    g_net_proto = game_label(panel, "协议 TCP 9009  MOVE 0~8 / RESET", COLOR_TEXT_DIM);
+    g_net_proto = game_label(panel, "协议 TCP 9010  MOVE 0~8 / RESET", COLOR_TEXT_DIM);
     lv_obj_set_pos(g_net_proto, 0, 56);
 
     g_net_tip = game_label(panel, "PC 端运行 tools\\ttt_client.ps1", COLOR_TEXT_DIM);
@@ -860,10 +900,65 @@ static void build_info(lv_obj_t *card)
     }
 }
 
+/* ==================== 游戏切换（井字棋 / 弹球） ==================== */
+
+/*
+ * 两个游戏共用一个"游戏"标签页，顶部一条小切换按钮切过去。
+ *
+ * 每个游戏各放一个和整页同尺寸的透明容器，坐标都是 0,0。
+ * 这样内部卡片继续用原来的绝对坐标，切换只是把另一层隐藏掉，
+ * 布局数字一个都不用动 —— 这是最不容易改出 bug 的接法。
+ */
+static lv_obj_t *game_layer(lv_obj_t *parent)
+{
+    lv_obj_t *p = lv_obj_create(parent);
+
+    lv_obj_set_pos(p, 0, 0);
+    lv_obj_set_size(p, lv_obj_get_width(parent), lv_obj_get_height(parent));
+    lv_obj_set_style_bg_opa(p, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(p, 0, 0);
+    lv_obj_set_style_pad_all(p, 0, 0);
+    lv_obj_clear_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    return p;
+}
+
+static void game_show(int idx)
+{
+    int i;
+
+    for (i = 0; i < 2; i++)
+    {
+        bool on = (i == idx);
+
+        lv_obj_set_style_bg_color(g_sw_btn[i], on ? COLOR_CELL_WIN : COLOR_BG, 0);
+        lv_obj_set_style_border_color(g_sw_btn[i], on ? COLOR_ACCENT : COLOR_LINE, 0);
+        lv_obj_set_style_text_color(g_sw_lbl[i], on ? COLOR_ACCENT : COLOR_TEXT_DIM, 0);
+    }
+
+    if (idx == 0)
+    {
+        lv_obj_clear_flag(g_layer_ttt, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(g_layer_pb, LV_OBJ_FLAG_HIDDEN);
+    }
+    else
+    {
+        lv_obj_add_flag(g_layer_ttt, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(g_layer_pb, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void sw_cb(lv_event_t *e)
+{
+    game_show((int)(intptr_t)lv_event_get_user_data(e));
+}
+
 void game_page_build(lv_obj_t *parent)
 {
     lv_obj_t *board_card;
     lv_obj_t *info_card;
+    lv_obj_t *bar;
+    int page_w;
+    int bar_w = 268;
 
     if (parent == NULL)
         return;
@@ -872,11 +967,34 @@ void game_page_build(lv_obj_t *parent)
 
     local_ip(g_ip, (int)sizeof(g_ip));
 
-    board_card = game_card(parent, 24, 24, BOARD_CARD_W, BOARD_CARD_H);
+    g_layer_ttt = game_layer(parent);
+    board_card = game_card(g_layer_ttt, 24, 24, BOARD_CARD_W, BOARD_CARD_H);
     build_board(board_card);
 
-    info_card = game_card(parent, 560, 24, INFO_CARD_W, INFO_CARD_H);
+    info_card = game_card(g_layer_ttt, 560, 24, INFO_CARD_W, INFO_CARD_H);
     build_info(info_card);
+
+    g_layer_pb = game_layer(parent);
+    pinball_page_build(g_layer_pb);
+
+    /* 切换条最后建，压在两层上面才点得到 */
+    page_w = lv_obj_get_width(parent);
+
+    bar = lv_obj_create(parent);
+    lv_obj_set_pos(bar, (page_w - bar_w) / 2, 0);
+    lv_obj_set_size(bar, bar_w, 22);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    lv_obj_set_style_pad_all(bar, 0, 0);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+    g_sw_btn[0] = game_button(bar, 0, 0, 130, 22, "井字棋", &g_sw_lbl[0]);
+    g_sw_btn[1] = game_button(bar, 138, 0, 130, 22, "弹球", &g_sw_lbl[1]);
+
+    lv_obj_add_event_cb(g_sw_btn[0], sw_cb, LV_EVENT_CLICKED, (void *)(intptr_t)0);
+    lv_obj_add_event_cb(g_sw_btn[1], sw_cb, LV_EVENT_CLICKED, (void *)(intptr_t)1);
+
+    game_show(0);
 
     ttt_reset(&g_board, TTT_X);
     g_counted = false;
