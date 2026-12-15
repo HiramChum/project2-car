@@ -1,4 +1,4 @@
-# Prerequisites
+﻿# Prerequisites
 *.d
 
 # Object files
@@ -51,9 +51,9 @@ Module.symvers
 Mkfile.old
 dkms.conf
 /Debug/
-# ==================== car-ui 私有工程附加规则 ====================
-# 上游 lvgl 的演示/文档/脚本/测试目录体积 89MB，和本工程无关，不进仓库。
-# 但保留 lvgl/src（10MB）和顶层头文件，这样 clone 下来就能直接 make。
+# ==================== car-ui 绉佹湁宸ョ▼闄勫姞瑙勫垯 ====================
+# 涓婃父 lvgl 鐨勬紨绀?鏂囨。/鑴氭湰/娴嬭瘯鐩綍浣撶Н 89MB锛屽拰鏈伐绋嬫棤鍏筹紝涓嶈繘浠撳簱銆?
+# 浣嗕繚鐣?lvgl/src锛?0MB锛夊拰椤跺眰澶存枃浠讹紝杩欐牱 clone 涓嬫潵灏辫兘鐩存帴 make銆?
 /lvgl/demos/
 /lvgl/examples/
 /lvgl/docs/
@@ -66,10 +66,10 @@ dkms.conf
 /lv_demos/
 /lv_examples/
 
-# 可执行文件（顶层 Makefile 的 BIN = demo）
+# 鍙墽琛屾枃浠讹紙椤跺眰 Makefile 鐨?BIN = demo锛?
 /demo
 
-# 编辑器与系统垃圾
+# 缂栬緫鍣ㄤ笌绯荤粺鍨冨溇
 .vscode/
 desktop.ini
 Thumbs.db
@@ -77,3 +77,9 @@ Thumbs.db
 *.bak
 *.orig
 *.rej
+chat-server/chat_client
+*.dat
+*.dat.bak
+*.o
+*.cc_stamp
+chat-server/chat_server
